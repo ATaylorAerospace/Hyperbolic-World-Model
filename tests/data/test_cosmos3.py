@@ -598,6 +598,10 @@ def test_dataset_splits_and_config(generated: Path) -> None:
     assert sum(len(p) for p in parts) == len(Cosmos3TrajectoryDataset(generated, horizon=4))
     with pytest.raises(ValueError):
         Cosmos3TrajectoryDataset(generated, split="dev")
+    for bad in ((0.8, 0.3), (-0.1, 0.5), (0.8,)):
+        with pytest.raises(ValueError, match="split_fractions"):
+            Cosmos3TrajectoryDataset(generated, horizon=4, split_fractions=bad)
+    Cosmos3TrajectoryDataset(generated, horizon=4, split_fractions=(0.9, 0.1))  # no test split
     cfg = {
         "name": "cosmos3_generated",
         "root": str(generated),
@@ -799,3 +803,12 @@ def test_dataset_standardises_actions_with_train_split_statistics(generated: Pat
     }
     assert build_dataset(cfg, split="all").action_stats is None
     assert build_dataset({**cfg, "normalise_actions": True}, split="all").action_stats is not None
+
+
+def test_dataset_refuses_a_manifest_that_mixes_action_dimensions(generated: Path) -> None:
+    """Two action layouts in one root used to fail inside torch.cat with a size mismatch."""
+    records = g.read_manifest(generated)
+    records[-1]["action_dim"] = int(records[-1]["action_dim"]) + 1
+    g.write_manifest(generated, records)
+    with pytest.raises(ValueError, match="mixes action dimensions"):
+        Cosmos3TrajectoryDataset(generated, horizon=4)

@@ -62,6 +62,10 @@ def test_saturation_horizon() -> None:
     assert saturation_horizon(torch.tensor([0.0, 0.0]), 0.95) == 1
     with pytest.raises(ValueError, match="empty"):
         saturation_horizon([], 0.95)
+    # A NaN or infinite divergence used to end in an IndexError from an empty nonzero().
+    for bad in ([math.nan, math.nan], [0.1, math.nan, 0.3], [0.1, math.inf]):
+        with pytest.raises(ValueError, match="not finite"):
+            saturation_horizon(bad, 0.95)
 
 
 def test_branch_pairs_validation() -> None:

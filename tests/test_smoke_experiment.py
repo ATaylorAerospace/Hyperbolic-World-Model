@@ -226,3 +226,68 @@ def test_rollout_tasks_fail_before_the_model_is_built(
     with pytest.raises(ValueError, match=match):
         run(cfg)
     assert not (tmp_path / "metrics.json").exists()
+
+
+def test_a_non_finite_loss_stops_training_and_writes_no_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One NaN action used to turn every weight and every metric into NaN, and the run still
+    trained every epoch and saved its metrics.json as if it had succeeded."""
+    from hyperbolic_world_model.data.synthetic import SyntheticTrajectoryDataset
+
+    original = SyntheticTrajectoryDataset.__getitem__
+
+    def corrupt(self: SyntheticTrajectoryDataset, idx: int) -> dict:
+        item = dict(original(self, idx))
+        if idx == 3:
+            item["actions"] = item["actions"].clone()
+            item["actions"][0, 0] = float("nan")
+        return item
+
+    monkeypatch.setattr(SyntheticTrajectoryDataset, "__getitem__", corrupt)
+    with pytest.raises(FloatingPointError, match=r"epoch 0.*poincare, K=-1\.0, dim=8.*actions"):
+        run(_compose(tmp_path, "training.epochs=50"))
+    assert not (tmp_path / "metrics.json").exists()
+
+
+def test_a_diverged_head_is_reported_as_such(tmp_path: Path) -> None:
+    from hyperbolic_world_model.models.registry import build_model
+    from hyperbolic_world_model.training.train_predictor import non_finite_loss_error
+
+    bundle = build_model(_compose(tmp_path), action_dim=4)
+    z, actions = torch.zeros(2, 3, 16), torch.zeros(2, 2, 4)
+    assert "the head diverged" in str(non_finite_loss_error(bundle, 4, 7, z, actions))
+    z[0, 0, 0] = float("inf")
+    assert "encoder latents" in str(non_finite_loss_error(bundle, 4, 7, z, actions))
+
+
+def test_a_task_listed_twice_is_refused_before_training(tmp_path: Path) -> None:
+    """Results are keyed by task name, so the second latent_rollout used to overwrite the first
+    in metrics.json and in latent_rollout_curves.csv without a word."""
+    cfg = _compose(tmp_path, "training.epochs=50")
+    cfg.tasks = OmegaConf.create(
+        [{"name": "latent_rollout", "horizon": 2}, {"name": "latent_rollout", "horizon": 8}]
+    )
+    with pytest.raises(ValueError, match=r"listed more than once: \['latent_rollout'\]"):
+        run(cfg)
+    assert not (tmp_path / "metrics.json").exists()
+
+
+def test_outputs_record_resolved_config_and_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """config.yaml used to keep ``${seed}`` and ``${oc.env:DATA_ROOT,data}`` unresolved, so it
+    did not say which values the run used; HWM_DEVICE overrode a device recorded nowhere."""
+    from hyperbolic_world_model.training.train_predictor import provenance
+
+    monkeypatch.setenv("HWM_DEVICE", "cpu")
+    cfg = _compose(tmp_path, "seed=2", "device=cuda", "training.epochs=1")
+    run(cfg)
+    text = (tmp_path / "config.yaml").read_text()
+    assert "${" not in text
+    assert OmegaConf.load(tmp_path / "config.yaml").models.head.seed == 2
+    payload = json.loads((tmp_path / "metrics.json").read_text())
+    assert payload["provenance"] == provenance("cpu")
+    assert payload["provenance"]["torch"] == torch.__version__
+    assert payload["provenance"]["geoopt"] and payload["provenance"]["python"]
+    assert not list(tmp_path.glob("*.tmp"))  # written through a temporary file, then renamed

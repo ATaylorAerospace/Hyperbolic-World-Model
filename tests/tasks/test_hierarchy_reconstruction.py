@@ -154,3 +154,13 @@ def test_custom_levels() -> None:
         "task",
         "primitive",
     )
+
+
+def test_levels_are_checked_against_the_metadata_before_training() -> None:
+    """A level the data does not carry used to raise a bare KeyError once training had finished."""
+    ds = synthetic_dataset(n_episodes=16, horizon=2)
+    HierarchyReconstructionTask(levels=("embodiment", "primitive")).check_dataset(ds)
+    with pytest.raises(ValueError, match=r"item metadata has no \['robot'\]"):
+        HierarchyReconstructionTask(levels=("embodiment", "robot")).check_dataset(ds)
+    with pytest.raises(ValueError, match="at least one metadata key"):
+        HierarchyReconstructionTask(levels=())

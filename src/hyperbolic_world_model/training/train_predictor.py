@@ -16,14 +16,23 @@ Invariants enforced here (see docs/methodology.md):
     * when ``data.holdout_combinations`` is set, the head is trained on the seen
       (embodiment, primitive) combinations only, so the compositional-generalisation task
       evaluates combinations the head never saw.
+    * training stops with ``FloatingPointError`` at the first non-finite loss, so a diverged head
+      or a corrupt batch never writes a ``metrics.json`` full of NaN that a report would then
+      quietly leave out of its means.
+    * ``metrics.json`` is written once, through a temporary file, with the device and the
+      package versions the run used; ``config.yaml`` is saved with every interpolation resolved.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import platform
+import subprocess
 import time
+from importlib import metadata
 from pathlib import Path
 from typing import Any
 
@@ -87,8 +96,41 @@ def training_subset(dataset: Dataset, holdout) -> Dataset:
 
 
 def build_tasks(cfg: DictConfig) -> list[Task]:
-    """Instantiate every task in ``cfg.tasks`` (done before training so bad configs fail fast)."""
-    return [build_task(OmegaConf.to_container(task_cfg, resolve=True)) for task_cfg in cfg.tasks]
+    """Instantiate every task in ``cfg.tasks`` (done before training so bad configs fail fast).
+
+    Raises:
+        ValueError: if a task is listed twice. Results are keyed by task name in
+            ``metrics.json`` and in ``<task>_curves.csv``, so the second would overwrite the first.
+    """
+    tasks = [build_task(OmegaConf.to_container(task_cfg, resolve=True)) for task_cfg in cfg.tasks]
+    names = [task.name for task in tasks]
+    repeated = sorted({name for name in names if names.count(name) > 1})
+    if repeated:
+        raise ValueError(
+            f"tasks listed more than once: {repeated}; results are stored per task name, so a "
+            "repeated task would overwrite the earlier one (run the variants as separate runs)"
+        )
+    return tasks
+
+
+def non_finite_loss_error(
+    bundle: ModelBundle, epoch: int, step: int, z: torch.Tensor, actions: torch.Tensor
+) -> FloatingPointError:
+    """The error raised when the training loss is NaN or infinite, saying where it came from."""
+    if not bool(torch.isfinite(z).all()):
+        cause = "the encoder latents of this batch are not finite (check the frames)"
+    elif not bool(torch.isfinite(actions).all()):
+        cause = "the actions of this batch are not finite (check the data and its normalisation)"
+    else:
+        cause = (
+            "the inputs are finite, so the head diverged (lower training.lr, keep "
+            "training.grad_clip set, or lower models.head.max_radius)"
+        )
+    return FloatingPointError(
+        f"non-finite training loss at epoch {epoch}, step {step} "
+        f"({bundle.manifold.name}, K={bundle.manifold.curvature}, "
+        f"dim={bundle.predictor.latent_dim}): {cause}"
+    )
 
 
 @torch.no_grad()
@@ -137,7 +179,7 @@ def train(bundle: ModelBundle, dataset, cfg: DictConfig, device: str) -> list[di
     for epoch in range(int(cfg.training.epochs)):
         total, n = 0.0, 0
         t0 = time.time()
-        for batch in loader:
+        for step, batch in enumerate(loader):
             if cache:
                 z, actions = batch
             else:
@@ -147,6 +189,10 @@ def train(bundle: ModelBundle, dataset, cfg: DictConfig, device: str) -> list[di
                     z = bundle.encoder.encode(frames)
             pred, target = head(z, actions)
             loss = head.loss(pred, target)
+            loss_value = loss.item()
+            if not math.isfinite(loss_value):
+                # One NaN update makes every weight NaN; stop before it reaches the results.
+                raise non_finite_loss_error(bundle, epoch, step, z, actions)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             if cfg.training.grad_clip:
@@ -154,7 +200,7 @@ def train(bundle: ModelBundle, dataset, cfg: DictConfig, device: str) -> list[di
                     head.trainable_parameters(), float(cfg.training.grad_clip)
                 )
             opt.step()
-            total += loss.item() * z.shape[0]
+            total += loss_value * z.shape[0]
             n += z.shape[0]
         rec = {"epoch": epoch, "loss": total / max(n, 1), "seconds": time.time() - t0}
         history.append(rec)
@@ -179,6 +225,55 @@ def evaluate(
     return out
 
 
+def _version(package: str) -> str | None:
+    try:
+        return metadata.version(package)
+    except metadata.PackageNotFoundError:
+        return None
+
+
+def _git_commit() -> str | None:
+    """Commit of the source checkout the package runs from, or ``None`` (a wheel, no git)."""
+    root = Path(__file__).resolve().parents[3]
+    if not (root / ".git").exists():  # an installed wheel: never report an enclosing repository
+        return None
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout.strip() or None if out.returncode == 0 else None
+
+
+def provenance(device: str | None = None) -> dict[str, Any]:
+    """What a run needs recorded to be repeated: the device and the versions that produced it."""
+    return {
+        "device": device,
+        "python": platform.python_version(),
+        "torch": torch.__version__,
+        "geoopt": _version("geoopt"),
+        "hyperbolic_world_model": _version("hyperbolic-world-model"),
+        "git_commit": _git_commit(),
+    }
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    """Write ``text`` (UTF-8) to ``path`` through a temporary file in the same directory.
+
+    A run killed mid-write then leaves either the previous file or none, never a truncated
+    ``metrics.json`` that would stop the next report.
+    """
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def write_outputs(
     out_dir: Path,
     cfg: DictConfig,
@@ -186,9 +281,12 @@ def write_outputs(
     history,
     results,
     n_train: int | None = None,
+    device: str | None = None,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    OmegaConf.save(cfg, out_dir / "config.yaml")
+    # Resolved, so the file records the values the run used (the seed behind ``${seed}``, the
+    # data root behind ``${oc.env:DATA_ROOT,data}``) rather than the interpolations.
+    OmegaConf.save(cfg, out_dir / "config.yaml", resolve=True)
     payload = {
         "experiment": cfg.experiment_name,
         "geometry": bundle.manifold.name,
@@ -197,10 +295,10 @@ def write_outputs(
         "seed": int(cfg.seed),
         "model": bundle.name,
         "n_train": n_train,
+        "provenance": provenance(device),
         "train_history": history,
         "tasks": {r.task: r.to_json_dict() for r in results},
     }
-    (out_dir / "metrics.json").write_text(json.dumps(payload, indent=2))
     for r in results:
         if r.curves is not None:
             r.curves.to_csv(out_dir / f"{r.task}_curves.csv", index=False)
@@ -218,7 +316,8 @@ def write_outputs(
         ckpt_path = ckpt_dir / "head.pt"
         torch.save(bundle.predictor.state_dict(), ckpt_path)
         payload["head_checkpoint"] = str(ckpt_path)
-        (out_dir / "metrics.json").write_text(json.dumps(payload, indent=2))
+    # Last, and in one step: a metrics.json on disk means the run finished and saved its head.
+    write_text_atomic(out_dir / "metrics.json", json.dumps(payload, indent=2))
 
 
 def run(cfg: DictConfig) -> dict[str, Any]:
@@ -240,7 +339,7 @@ def run(cfg: DictConfig) -> dict[str, Any]:
     history = train(bundle, train_subset, cfg, device)
     results = evaluate(bundle, eval_ds, cfg, device, tasks=tasks)
     out_dir = Path(cfg.output_dir)
-    write_outputs(out_dir, cfg, bundle, history, results, n_train=len(train_subset))
+    write_outputs(out_dir, cfg, bundle, history, results, n_train=len(train_subset), device=device)
     return {
         "history": history,
         "results": results,

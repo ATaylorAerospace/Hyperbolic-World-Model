@@ -52,7 +52,7 @@ from torch.utils.data import Dataset
 
 from hyperbolic_world_model.metrics.geodesic_error import geodesic_error
 from hyperbolic_world_model.models.registry import ModelBundle
-from hyperbolic_world_model.tasks.base import Task, TaskResult, spearman
+from hyperbolic_world_model.tasks.base import Task, TaskResult, check_batch_size, spearman
 
 DIVERGENCES = ("latent_divergence", "embedded_divergence", "encoder_divergence", "pixel_divergence")
 
@@ -106,10 +106,20 @@ def branch_pairs_of(dataset: Dataset) -> list[tuple[int, int]]:
 
 
 def saturation_horizon(curve: Sequence[float] | Tensor, fraction: float) -> int:
-    """First horizon (1-based) at which ``curve`` reaches ``fraction`` of its maximum."""
+    """First horizon (1-based) at which ``curve`` reaches ``fraction`` of its maximum.
+
+    Raises:
+        ValueError: if the curve is empty or holds a NaN or infinite value. A divergence that is
+            not finite means the latents themselves are not, and no horizon can be read from it.
+    """
     c = torch.as_tensor(curve, dtype=torch.float64)
     if c.numel() == 0:
         raise ValueError("empty curve")
+    if not bool(torch.isfinite(c).all()):
+        raise ValueError(
+            "the divergence curve is not finite, so it has no saturation horizon; the latents "
+            "or the rollout contain NaN or infinite values"
+        )
     return int((c >= fraction * c.max()).nonzero(as_tuple=True)[0][0]) + 1
 
 
@@ -144,7 +154,7 @@ class LongHorizonConsistencyTask(Task):
         if not 0 < float(saturation_fraction) <= 1:
             raise ValueError("saturation_fraction must be in (0, 1]")
         self.horizon = int(horizon)
-        self.batch_size = int(batch_size)
+        self.batch_size = check_batch_size(self.name, batch_size)
         self.saturation_fraction = float(saturation_fraction)
         if not 0 < float(collapse_threshold) <= 1:
             raise ValueError("collapse_threshold must be in (0, 1]")
