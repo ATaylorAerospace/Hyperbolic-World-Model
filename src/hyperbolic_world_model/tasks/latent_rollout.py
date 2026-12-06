@@ -24,7 +24,12 @@ from torch.utils.data import Dataset
 
 from hyperbolic_world_model.metrics.geodesic_error import geodesic_error, static_baseline_error
 from hyperbolic_world_model.models.registry import ModelBundle
-from hyperbolic_world_model.tasks.base import Task, TaskResult, check_rollout_horizon
+from hyperbolic_world_model.tasks.base import (
+    Task,
+    TaskResult,
+    check_batch_size,
+    check_rollout_horizon,
+)
 
 
 @dataclass
@@ -99,7 +104,7 @@ class LatentRolloutTask(Task):
         if int(horizon) < 1:
             raise ValueError("horizon must be >= 1")
         self.horizon = int(horizon)
-        self.batch_size = int(batch_size)
+        self.batch_size = check_batch_size(self.name, batch_size)
 
     def check_dataset(self, dataset: Dataset) -> None:
         check_rollout_horizon(self.name, self.horizon, dataset)

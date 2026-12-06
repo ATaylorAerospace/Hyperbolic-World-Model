@@ -111,10 +111,23 @@ def is_ranked_metric(metric: str) -> bool:
 
 
 def collect_runs(outputs_root: Path) -> list[dict]:
-    """Load every ``metrics.json`` below ``outputs_root`` (recursively, sorted by path)."""
+    """Load every ``metrics.json`` below ``outputs_root`` (recursively, sorted by path).
+
+    Raises:
+        ValueError: if a file is not a JSON object, naming it. A report that skipped an
+            unreadable run would present means over fewer seeds than were run.
+    """
     runs = []
     for path in sorted(Path(outputs_root).rglob("metrics.json")):
-        payload = json.loads(path.read_text())
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise ValueError(
+                f"{path} is not valid JSON ({e}); the run was probably interrupted while "
+                "writing it. Re-run that configuration or remove its directory."
+            ) from e
+        if not isinstance(payload, dict):
+            raise ValueError(f"{path} must hold a JSON object, got {type(payload).__name__}")
         payload["_path"] = str(path.parent)
         runs.append(payload)
     return runs

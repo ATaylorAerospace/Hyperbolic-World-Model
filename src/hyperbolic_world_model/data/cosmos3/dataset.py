@@ -91,6 +91,18 @@ class Cosmos3TrajectoryDataset(Dataset):
             raise ValueError("horizon must be >= 1 or None")
         if stride < 1:
             raise ValueError("stride must be >= 1")
+        fractions = tuple(float(f) for f in split_fractions)
+        if len(fractions) != 2 or min(fractions) < 0 or sum(fractions) > 1 + 1e-9:
+            raise ValueError(
+                "split_fractions must be (train, val), both >= 0 and summing to at most 1 "
+                f"(the rest is test); got {tuple(split_fractions)}"
+            )
+        action_dims = sorted({int(r["action_dim"]) for r in self.records})
+        if len(action_dims) > 1:
+            raise ValueError(
+                f"the manifest under {self.root} mixes action dimensions {action_dims}; one "
+                "dataset needs a single action layout (generate each layout into its own root)"
+            )
         self.horizon = horizon
         self.stride = int(stride)
         self.image_size = (image_size, image_size) if isinstance(image_size, int) else image_size

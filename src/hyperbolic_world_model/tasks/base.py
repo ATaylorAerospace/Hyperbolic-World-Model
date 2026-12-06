@@ -159,6 +159,13 @@ class Task(ABC):
             offset += n
 
 
+def check_batch_size(task: str, batch_size: int) -> int:
+    """``batch_size`` as an int, refused when below one (at construction, before any training)."""
+    if int(batch_size) < 1:
+        raise ValueError(f"{task}: batch_size must be >= 1, got {batch_size}")
+    return int(batch_size)
+
+
 def dataset_horizon(dataset: Dataset) -> int:
     """Number of actions per item of ``dataset`` (read from its first item).
 
@@ -302,6 +309,7 @@ __all__ = [
     "EmbeddedBatch",
     "Task",
     "TaskResult",
+    "check_batch_size",
     "check_rollout_horizon",
     "dataset_horizon",
     "frechet_mean",

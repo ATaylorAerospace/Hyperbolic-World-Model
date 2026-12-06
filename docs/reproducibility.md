@@ -52,11 +52,22 @@ resolved versions of everything else match the lockfile. Do not edit `uv.lock` b
 
 ```text
 outputs/<experiment>/geometry=<name>,K=<curvature>,dim=<latent_dim>,seed=<seed>/
-├── config.yaml                 # fully resolved Hydra config, including seed and model ids
-├── metrics.json                # geometry + curvature + latent_dim + seed + per-task metrics + train loss history
+├── config.yaml                 # fully resolved Hydra config (no ${...} left), including seed, data root and model ids
+├── metrics.json                # geometry + curvature + latent_dim + seed + provenance + per-task metrics + train loss history
 ├── <task>_curves.csv           # one per task: error vs horizon, dist0 vs depth, divergence vs horizon, seen vs unseen
 └── hydra/                      # Hydra's own logs and override records
 ```
+
+`metrics.json` carries a `provenance` block: the device the run actually used (`HWM_DEVICE`
+overrides the config), the Python, torch, geoopt and package versions, and the git commit of the
+source checkout (`null` from an installed wheel). It is written last and in one step, through a
+temporary file, so a `metrics.json` on disk means the run finished; a run that was killed leaves
+none, and the report stops with the file named if it ever meets one it cannot parse.
+
+Training stops with `FloatingPointError` at the first non-finite loss and writes no
+`metrics.json`. A diverged run is therefore a missing run with an error in the Hydra log, never a
+row of NaN that the tables would leave out of a mean; the `n_seeds` column of
+`tables/summary.md` shows how many seeds each configuration has.
 
 The seed is part of the directory name so the three seeds of a sweep never overwrite each other
 and the report can show mean ± std. The report (`outputs/report/`) is a pure function of these

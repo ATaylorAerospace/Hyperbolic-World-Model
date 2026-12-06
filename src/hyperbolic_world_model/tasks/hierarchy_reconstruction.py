@@ -43,7 +43,13 @@ from hyperbolic_world_model.metrics.distortion import (
     pairwise_distances,
 )
 from hyperbolic_world_model.models.registry import ModelBundle
-from hyperbolic_world_model.tasks.base import Task, TaskResult, frechet_mean, spearman
+from hyperbolic_world_model.tasks.base import (
+    Task,
+    TaskResult,
+    check_batch_size,
+    frechet_mean,
+    spearman,
+)
 
 SCORES = ("average_distortion", "map", "depth_spearman")
 
@@ -123,12 +129,25 @@ class HierarchyReconstructionTask(Task):
         levels: Sequence[str] = LEVELS,
         n_iter: int = 100,
     ) -> None:
-        self.batch_size = int(batch_size)
+        self.batch_size = check_batch_size(self.name, batch_size)
         self.n_seeds = int(n_seeds)
         self.levels = tuple(str(k) for k in levels)
         self.n_iter = int(n_iter)
         if self.n_seeds < 0:
             raise ValueError("n_seeds must be >= 0")
+        if not self.levels:
+            raise ValueError("levels must name at least one metadata key")
+
+    def check_dataset(self, dataset: Dataset) -> None:
+        """The items carry every level key, checked on the first item before any training."""
+        super().check_dataset(dataset)
+        meta = dataset[0]["meta"]
+        missing = [k for k in self.levels if k not in meta]
+        if missing:
+            raise ValueError(
+                f"{self.name}: item metadata has no {missing} (levels={list(self.levels)}, "
+                f"metadata keys={sorted(meta)})"
+            )
 
     @torch.no_grad()
     def trajectory_latents(

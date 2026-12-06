@@ -261,3 +261,13 @@ def test_check_dataset_refuses_empty_data_and_short_horizons() -> None:
             task.check_dataset(empty)
     with pytest.raises(ValueError, match="horizon must be >= 1"):
         CompositionalGeneralizationTask(horizon=0, holdout=[["arm_a", "grasp"]])
+
+
+@pytest.mark.parametrize("name", sorted(TASKS))
+def test_every_task_refuses_a_batch_size_below_one(name: str) -> None:
+    """A zero batch size used to surface in the DataLoader, after every epoch had trained."""
+    extra = {"holdout": [["arm_a", "grasp"]]} if name == "compositional_generalization" else {}
+    assert build_task({"name": name, "batch_size": 1, **extra}).batch_size == 1
+    for bad in (0, -4):
+        with pytest.raises(ValueError, match=f"{name}: batch_size must be >= 1"):
+            build_task({"name": name, "batch_size": bad, **extra})

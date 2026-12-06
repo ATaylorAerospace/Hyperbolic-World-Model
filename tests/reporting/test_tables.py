@@ -53,6 +53,20 @@ def test_collect_and_results_table(tmp_path: Path) -> None:
     assert results_table([]).empty and collect_runs(tmp_path / "nothing") == []
 
 
+def test_collect_runs_names_an_unreadable_metrics_file(tmp_path: Path) -> None:
+    """A run killed mid-write must stop the report by name, not be skipped or raise a bare
+    JSONDecodeError that does not say which of the sweep's files is broken."""
+    root = write_outputs_tree(tmp_path / "outputs")
+    broken = root / "interrupted" / "metrics.json"
+    broken.parent.mkdir()
+    broken.write_text('{"experiment": "sweep", "tasks": {', encoding="utf-8")
+    with pytest.raises(ValueError, match=r"interrupted.metrics\.json is not valid JSON"):
+        collect_runs(root)
+    broken.write_text("[1, 2]", encoding="utf-8")
+    with pytest.raises(ValueError, match="must hold a JSON object, got list"):
+        collect_runs(root)
+
+
 def test_summary_table_aggregates_seeds(summary: pd.DataFrame) -> None:
     assert (summary["n_seeds"] == len(SEEDS)).all()
     row = summary[

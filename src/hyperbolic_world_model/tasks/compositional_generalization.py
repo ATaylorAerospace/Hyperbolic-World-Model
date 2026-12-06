@@ -33,7 +33,12 @@ from hyperbolic_world_model.data.splits import (
     split_by_combination,
 )
 from hyperbolic_world_model.models.registry import ModelBundle
-from hyperbolic_world_model.tasks.base import Task, TaskResult, check_rollout_horizon
+from hyperbolic_world_model.tasks.base import (
+    Task,
+    TaskResult,
+    check_batch_size,
+    check_rollout_horizon,
+)
 from hyperbolic_world_model.tasks.latent_rollout import LatentRolloutTask
 
 
@@ -69,7 +74,7 @@ class CompositionalGeneralizationTask(Task):
         if int(horizon) < 1:
             raise ValueError("horizon must be >= 1")
         self.horizon = int(horizon)
-        self.batch_size = int(batch_size)
+        self.batch_size = check_batch_size(self.name, batch_size)
         self.holdout = normalise_holdout(holdout)
         if not self.holdout:
             raise ValueError(

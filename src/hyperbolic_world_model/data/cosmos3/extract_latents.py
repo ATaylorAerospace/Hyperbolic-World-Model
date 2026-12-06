@@ -117,8 +117,12 @@ def load_cosmos3_model(checkpoint: str, work_dir: str | Path | None = None) -> A
     tests (requires the framework and a GPU).
     """
     try:
-        from cosmos_framework.inference.args import OmniSetupOverrides  # type: ignore[import-not-found]
-        from cosmos_framework.inference.common.init import init_output_dir  # type: ignore[import-not-found]
+        from cosmos_framework.inference.args import (
+            OmniSetupOverrides,  # type: ignore[import-not-found]
+        )
+        from cosmos_framework.inference.common.init import (
+            init_output_dir,  # type: ignore[import-not-found]
+        )
     except ImportError as e:
         raise RuntimeError(
             "NVIDIA's cosmos-framework is not installed; it is not a dependency of hyperbolic-world-model. "
