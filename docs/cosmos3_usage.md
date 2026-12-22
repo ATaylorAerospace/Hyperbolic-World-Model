@@ -22,6 +22,9 @@ NVIDIA Cosmos 3 (the Nano model, `nvidia/Cosmos3-Nano`, driven through NVIDIA's
 video rollouts plus metadata to `DATA_ROOT/cosmos3_generated/`. Every branch of a prompt shares the
 same start frame, so the output contains **branching futures** that real datasets rarely have:
 the long-horizon consistency task pairs branches and measures how fast latents diverge.
+`prompt_id` and `branch_id` become directory names (`rollouts/<prompt_id>/<branch_id>/`), so they
+may hold letters, digits, `.`, `_` and `-` only and must start with a letter or digit; anything
+else (a path separator, `..`) is refused when the action file is read, before any model is loaded.
 
 ```bash
 bash scripts/generate_cosmos3_trajectories.sh --start-frames prompts/frames --actions prompts/actions.json   # Cosmos3-Nano, droid_lerobot
@@ -34,7 +37,7 @@ Output layout:
 ```text
 DATA_ROOT/cosmos3_generated/
 ├── rollouts/<prompt_id>/<branch_id>/frames.npz   # frames uint8 (T, H, W, 3), actions float32 (T-1, a)
-├── rollouts/<prompt_id>/<branch_id>/rollout.mp4  # preview only, written if torchvision is importable
+├── rollouts/<prompt_id>/<branch_id>/rollout.mp4  # preview only, written when the ffmpeg CLI is installed
 ├── rollouts/<prompt_id>/<branch_id>/meta.json    # labels, seed, model key and sampler settings, timestamp
 ├── latents/<prompt_id>/<branch_id>.npz           # tokenizer latents float16 (T', D) + meta (after extraction)
 ├── manifest.jsonl                                # one line per rollout; the dataset reads only this

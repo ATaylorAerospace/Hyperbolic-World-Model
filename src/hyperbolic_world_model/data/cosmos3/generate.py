@@ -32,7 +32,7 @@ gripper (1)]``); ``action_dim`` must match that domain's width.
 
 Outputs (under ``--out``): ``rollouts/<prompt_id>/<branch_id>/frames.npz`` (``frames`` uint8
 ``(T, H, W, 3)``, ``actions`` float32 ``(T - 1, a)``), ``meta.json``, an optional ``rollout.mp4``
-preview when ``torchvision`` is importable, and one line per rollout appended to ``manifest.jsonl``.
+preview when the ``ffmpeg`` CLI is installed, and one line per rollout appended to ``manifest.jsonl``.
 
 The model call
 --------------
@@ -61,6 +61,7 @@ import json
 import logging
 import os
 import platform
+import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -77,6 +78,8 @@ DEFAULT_DOMAIN = "droid_lerobot"
 DEFAULT_CHUNK_SIZE = 16
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg"}
 LEVEL_KEYS = ("embodiment", "task", "primitive")
+#: ``prompt_id`` and ``branch_id`` become directory and file names under the output root.
+ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 # ---------------------------------------------------------------------------- inputs
@@ -116,6 +119,22 @@ def load_start_frame(path: Path) -> np.ndarray:
     return arr
 
 
+def check_id(kind: str, value: str) -> str:
+    """``value`` if it is safe as a single path component, else ``ValueError``.
+
+    Rollouts are written to ``rollouts/<prompt_id>/<branch_id>/`` and latents to
+    ``latents/<prompt_id>/<branch_id>.npz``, so an id holding a path separator or ``..`` would
+    write outside the output root (``"../../x"``) or make two rollouts share a directory
+    (prompt ``a/b`` branch ``c`` against prompt ``a`` branch ``b/c``).
+    """
+    if not ID_PATTERN.fullmatch(value):
+        raise ValueError(
+            f"{kind} {value!r} is not usable as a directory name: use letters, digits, '.', '_' "
+            "and '-' only, starting with a letter or digit"
+        )
+    return value
+
+
 def load_action_spec(actions_json: Path, start_frames_dir: Path) -> list[Prompt]:
     """Parse and validate the action-sequence JSON against the start-frame directory."""
     spec = json.loads(Path(actions_json).read_text(encoding="utf-8"))
@@ -125,7 +144,7 @@ def load_action_spec(actions_json: Path, start_frames_dir: Path) -> list[Prompt]
     prompts: list[Prompt] = []
     seen: set[str] = set()
     for p in spec["prompts"]:
-        pid = str(p["prompt_id"])
+        pid = check_id("prompt_id", str(p["prompt_id"]))
         if pid in seen:
             raise ValueError(f"duplicate prompt_id {pid!r}")
         seen.add(pid)
@@ -135,7 +154,7 @@ def load_action_spec(actions_json: Path, start_frames_dir: Path) -> list[Prompt]
         branches = []
         bids: set[str] = set()
         for b in p["branches"]:
-            bid = str(b["branch_id"])
+            bid = check_id(f"prompt {pid}: branch_id", str(b["branch_id"]))
             if bid in bids:
                 raise ValueError(f"prompt {pid}: duplicate branch_id {bid!r}")
             bids.add(bid)
@@ -218,6 +237,19 @@ def write_video_ffmpeg(path: Path, frames: np.ndarray, fps: int) -> Path | None:
     return path
 
 
+def parse_probe_size(stdout: str) -> tuple[int, int]:
+    """``(width, height)`` from ``ffprobe -show_entries stream=width,height -of csv=p=0`` output.
+
+    ffprobe prints ``256,256`` for most files but ``256,256,`` (a trailing separator) or a second
+    line when the stream carries side data; only the first two fields of the first line count.
+    """
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    fields = [f for f in lines[0].split(",") if f.strip()] if lines else []
+    if len(fields) < 2:
+        raise RuntimeError(f"could not read the video size from ffprobe output {stdout!r}")
+    return int(fields[0]), int(fields[1])
+
+
 def read_video_ffmpeg(path: Path) -> np.ndarray:
     """Decode an mp4 to ``(T, H, W, 3)`` uint8 with ``ffprobe`` + ``ffmpeg`` (raw rgb24 over a pipe)."""
     import shutil
@@ -231,7 +263,7 @@ def read_video_ffmpeg(path: Path) -> np.ndarray:
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", str(path)],
         capture_output=True, text=True, check=True,
     )  # fmt: skip
-    w, h = (int(v) for v in probe.stdout.strip().split(","))
+    w, h = parse_probe_size(probe.stdout)
     raw = subprocess.run(
         ["ffmpeg", "-v", "error", "-i", str(path), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
         capture_output=True, check=True,
@@ -816,6 +848,7 @@ __all__ = [
     "DEFAULT_CHUNK_SIZE",
     "DEFAULT_DOMAIN",
     "DEFAULT_MODEL",
+    "ID_PATTERN",
     "MANIFEST_FIELDS",
     "ActionConditionedGenerator",
     "Branch",
@@ -824,11 +857,13 @@ __all__ = [
     "RolloutJob",
     "append_manifest",
     "branch_seed",
+    "check_id",
     "ffmpeg_available",
     "generate_rollouts",
     "load_action_spec",
     "load_start_frame",
     "main",
+    "parse_probe_size",
     "read_manifest",
     "read_video_ffmpeg",
     "write_manifest",

@@ -128,6 +128,7 @@ def test_dimension_efficiency_table(summary: pd.DataFrame) -> None:
 def test_metric_directions_and_bookkeeping() -> None:
     assert lower_is_better("geodesic_error_hmax") and not lower_is_better("map")
     assert not lower_is_better("divergence_spearman") and not lower_is_better("saturation_horizon")
+    assert not lower_is_better("divergence_spearman_within_horizon")
     assert is_result_metric("map") and not is_result_metric("map_std")
     assert not is_result_metric("n_items") and not is_result_metric("n_pairs")
 

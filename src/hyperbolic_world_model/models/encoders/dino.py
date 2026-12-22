@@ -17,6 +17,7 @@ import torch
 from torch import Tensor
 
 from hyperbolic_world_model.models.encoders import EncoderOutput, FrozenEncoder
+from hyperbolic_world_model.paths import ckpt_root, env_value
 
 DEFAULT_MODEL_ID = "facebook/dinov2-base"
 
@@ -77,16 +78,12 @@ def load_dinov2_encoder(
     """Load a frozen DINOv2 encoder from Hugging Face (cached under ``CKPT_ROOT/encoders/dinov2``)."""
     from transformers import AutoModel
 
-    cache = (
-        Path(cache_dir)
-        if cache_dir
-        else Path(os.environ.get("CKPT_ROOT", "checkpoints")) / "encoders" / "dinov2"
-    )
+    cache = Path(cache_dir) if cache_dir else ckpt_root() / "encoders" / "dinov2"
     model = AutoModel.from_pretrained(
         model_id,
         revision=revision,
         cache_dir=str(cache),
-        token=os.environ.get("HF_TOKEN") or None,
+        token=env_value("HF_TOKEN"),
     )
     model.to(device)
     encoder = DINOv2Encoder(model, pooling=pooling)

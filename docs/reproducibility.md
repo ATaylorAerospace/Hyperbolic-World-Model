@@ -13,7 +13,7 @@ bash scripts/run_smoke.sh
 # Full pipeline (GPU, requires weights and data)
 bash scripts/download_weights.sh          # V-JEPA 2, DINOv2, Cosmos 3 Nano (HF_TOKEN for Cosmos)
 bash scripts/generate_cosmos3_trajectories.sh
-bash scripts/run_baseline.sh
+bash scripts/run_baseline.sh               # Euclidean head over the sweep's dimensions and seeds
 bash scripts/run_curvature_sweep.sh both
 bash scripts/make_report.sh               # regenerates every table and figure from outputs/
 ```
@@ -53,7 +53,7 @@ resolved versions of everything else match the lockfile. Do not edit `uv.lock` b
 ```text
 outputs/<experiment>/geometry=<name>,K=<curvature>,dim=<latent_dim>,seed=<seed>/
 ├── config.yaml                 # fully resolved Hydra config (no ${...} left), including seed, data root and model ids
-├── metrics.json                # geometry + curvature + latent_dim + seed + provenance + per-task metrics + train loss history
+├── metrics.json                # geometry + curvature + latent_dim + seed + provenance + latent-cache record + per-task metrics + train loss history
 ├── <task>_curves.csv           # one per task: error vs horizon, dist0 vs depth, divergence vs horizon, seen vs unseen
 └── hydra/                      # Hydra's own logs and override records
 ```
@@ -79,10 +79,46 @@ the list of tables and figures).
 | Variable | Default | Effect |
 |---|---|---|
 | `HF_TOKEN` | unset | Authenticates Hugging Face downloads (needed for gated Cosmos 3) |
-| `WANDB_API_KEY` | unset | Enables Weights & Biases logging; JSON logs are always written |
 | `DATA_ROOT` | `data` | Root for datasets |
 | `CKPT_ROOT` | `checkpoints` | Root for encoder weights and trained heads |
 | `HWM_DEVICE` | config `device` (`cpu`) | Forces the device (CI sets `cpu`) |
 
-`training.cache_latents` (default `true`) encodes the dataset once with the frozen encoder and trains
-the head on cached latents; set it to `false` only when the latents do not fit in memory.
+A variable that is set but blank counts as unset. `.env.example` lists `DATA_ROOT=` and
+`CKPT_ROOT=` with no value and the run scripts export `.env` as it stands; `paths.py` reads every
+variable through one helper and the trainer drops blank ones before the config is resolved, so
+`${oc.env:DATA_ROOT,data}` gives `data/droid` rather than `/droid`.
+
+## Latents shared across the runs of a sweep
+
+The encoder is frozen, so the 90 runs of a hyperbolic sweep and the 15 of the baseline all get
+the same latents from the same frames. With `training.latent_cache: true` (set by
+`baseline_euclidean.yaml`, `poincare_sweep.yaml` and `lorentz_sweep.yaml`; off otherwise) the
+first run writes each split's encoder outputs to `training.latent_cache_dir`
+(`DATA_ROOT/latent_cache/<key>.pt`) and later runs read them. Three things keep an old file from
+reaching a new result (`training/latent_cache.py`):
+
+- **The key is a fingerprint of what produced the file.** For the encoder: its class, its config
+  section (`normalize_reps`, `pooling`, the pinned `hub_ref` or `revision`) and a checksum of
+  every parameter and buffer actually loaded. For the data: the resolved data config, the split
+  and the content, either the dataset's own `fingerprint()` (the Cosmos 3 loader hashes the bytes
+  of its rollout files with its windows and action statistics) or a hash of every item. Other
+  weights, another option, regenerated rollouts or another stride give another key, and the old
+  file is never opened.
+- **Every reuse is spot-checked.** `training.latent_cache_verify` items (default 8, drawn
+  differently by each run) are encoded again and compared with the stored rows. A mismatch means
+  something the fingerprint does not see has changed, such as the encoder's code; the split is
+  encoded again and the file replaced, with a warning in the log.
+- **Every run records what it did.** `metrics.json` has a `latent_cache` block with, per split,
+  the key, the file, the number of items checked and `status`: `written`, `hit` or `replaced`
+  (`null` when the cache is off).
+
+A seed gives the same numbers whether its run wrote the cache, reused it or ran without one: the
+cache never draws from the global random generator, so the head sees the same data order
+(`tests/test_smoke_experiment.py` compares the three). Deleting the directory is always safe; the
+next run encodes again. The cache keeps a split in memory, so it is refused when
+`training.cache_latents` is off.
+
+`training.cache_latents` (default `true`) encodes the training set once with the frozen encoder
+and trains the head on cached latents, and lets the tasks share one pass of the encoder over the
+evaluation set instead of one pass each; set it to `false` only when the latents do not fit in
+memory.

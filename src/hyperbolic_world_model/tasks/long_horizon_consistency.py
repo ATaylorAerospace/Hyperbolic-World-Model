@@ -24,6 +24,13 @@ Scalars: the pooled Spearman correlation between latent and encoder divergence o
 ``saturation_fraction`` of its maximum (later is better), and the divergence at the first and
 last horizon.
 
+Both divergences grow with the horizon, so the pooled correlation is high for any head whose
+rollouts simply drift apart over time, whether or not it tells a pair that diverges a lot from
+one that diverges a little. ``divergence_spearman_within_horizon`` removes that shared trend: it
+is the mean over horizons of the Spearman correlation across pairs at a fixed horizon (the
+``spearman`` column of the curves), so it only rewards ranking the pairs correctly. Read the two
+together; a high pooled value with a within-horizon value near zero is the horizon trend alone.
+
 Branch collapse. A world model can fail by rolling distinct action sequences toward one mean
 trajectory. Both divergences above are geodesic distances in the same manifold, so their ratio is
 unit-free and comparable across geometries and curvatures:
@@ -90,6 +97,20 @@ def separation_log_error(ratios: Sequence[float]) -> float:
     """Mean ``|log ratio|`` over the horizons with a defined ratio (NaN if there are none)."""
     logs = [abs(math.log(max(r, RATIO_FLOOR))) for r in ratios if not math.isnan(r)]
     return sum(logs) / len(logs) if logs else math.nan
+
+
+def within_horizon_spearman(a: Sequence[Sequence[float]], b: Sequence[Sequence[float]]) -> float:
+    """Mean over horizons of the Spearman correlation between ``a[h]`` and ``b[h]`` across pairs.
+
+    A horizon whose correlation is undefined (fewer than two pairs, or a constant side) is left
+    out; ``NaN`` if every horizon is. Unlike a correlation pooled over ``(pair, h)`` samples this
+    is blind to a trend the two quantities share along the horizon.
+    """
+    if len(a) != len(b):
+        raise ValueError(f"a and b must cover the same horizons, got {len(a)} and {len(b)}")
+    rhos = [spearman(x, y) for x, y in zip(a, b, strict=True)]
+    defined = [r for r in rhos if not math.isnan(r)]
+    return sum(defined) / len(defined) if defined else math.nan
 
 
 def branch_pairs_of(dataset: Dataset) -> list[tuple[int, int]]:
@@ -252,6 +273,9 @@ class LongHorizonConsistencyTask(Task):
         res = self.result(
             bundle,
             divergence_spearman=spearman(pooled["latent_divergence"], pooled["encoder_divergence"]),
+            divergence_spearman_within_horizon=within_horizon_spearman(
+                per_h["latent_divergence"][:h_eff], per_h["encoder_divergence"][:h_eff]
+            ),
             divergence_spearman_pixels=spearman(
                 pooled["latent_divergence"], pooled["pixel_divergence"]
             ),
@@ -293,4 +317,5 @@ __all__ = [
     "branch_separation",
     "saturation_horizon",
     "separation_log_error",
+    "within_horizon_spearman",
 ]

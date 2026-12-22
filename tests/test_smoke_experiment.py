@@ -77,6 +77,223 @@ def test_latent_cache_encodes_the_dataset_once(tmp_path: Path) -> None:
         assert calls["n"] == expected, (cache, calls["n"], expected)
 
 
+def test_evaluation_encodes_the_dataset_once_across_tasks(tmp_path: Path) -> None:
+    """Every task used to push the evaluation set through the frozen encoder again. With
+    ``cache_latents`` the rollout, hierarchy and compositional tasks share one pass; the
+    long-horizon task encodes its own branch windows."""
+    from hyperbolic_world_model.data import build_dataset
+    from hyperbolic_world_model.models.registry import build_model
+    from hyperbolic_world_model.training.train_predictor import build_tasks, evaluate
+
+    cfg = _compose(
+        tmp_path, "tasks=all", "data.n_branches=2", "data.holdout_combinations=[[arm_b,grasp]]"
+    )
+    ds = build_dataset(cfg.data, split="val")
+    calls, metrics = {}, {}
+    for cache in (True, False):
+        bundle = build_model(cfg, action_dim=ds.action_dim)
+        counter = {"n": 0}
+        orig = bundle.encoder.forward
+
+        def counting(frames, _orig=orig, _counter=counter):
+            _counter["n"] += 1
+            return _orig(frames)
+
+        bundle.encoder.forward = counting  # type: ignore[method-assign]
+        cfg.training.cache_latents = cache
+        results = evaluate(bundle, ds, cfg, "cpu", tasks=build_tasks(cfg))
+        assert bundle.encoder_cache is None  # dropped once the evaluation is over
+        calls[cache] = counter["n"]
+        metrics[cache] = {r.task: r.metrics for r in results}
+    per_pass = -(-len(ds) // 32)  # rollout, hierarchy and compositional tasks use batch_size 32
+    long_horizon = calls[True] - per_pass
+    assert long_horizon > 0
+    # Uncached: one pass for the rollout task, one for the hierarchy task, and the compositional
+    # task's seen and unseen subsets (each rounded up to whole batches).
+    assert calls[False] - long_horizon >= 3 * per_pass
+    assert calls[True] < calls[False]
+    for task, values in metrics[False].items():
+        assert set(values) == set(metrics[True][task])
+        for name, value in values.items():
+            assert metrics[True][task][name] == pytest.approx(
+                value, rel=1e-5, abs=1e-6, nan_ok=True
+            )
+
+
+def _count_synthetic_encoder_calls(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    from hyperbolic_world_model.models.encoders.synthetic import SyntheticEncoder
+
+    calls = {"n": 0}
+    orig = SyntheticEncoder.forward
+
+    def counting(self, frames):
+        calls["n"] += 1
+        return orig(self, frames)
+
+    monkeypatch.setattr(SyntheticEncoder, "forward", counting)
+    return calls
+
+
+def _numbers(out_dir: Path) -> tuple[list[float], dict[str, dict[str, float]]]:
+    payload = json.loads((out_dir / "metrics.json").read_text())
+    losses = [rec["loss"] for rec in payload["train_history"]]
+    return losses, {task: res["metrics"] for task, res in payload["tasks"].items()}
+
+
+def test_disk_latent_cache_is_shared_by_runs_and_changes_no_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every run of a sweep used to encode the same frames with the same frozen encoder. With
+    ``training.latent_cache`` the first run writes the latents and the rest read them, and a
+    seed gives the same numbers whether its run had no cache, wrote it or reused it."""
+    calls = _count_synthetic_encoder_calls(monkeypatch)
+    cache = f"training.latent_cache_dir={tmp_path / 'cache'}"
+
+    def one(name: str, *overrides: str) -> tuple[int, dict]:
+        calls["n"] = 0
+        out = run(_compose(tmp_path / name, "training.epochs=3", *overrides))
+        return calls["n"], out
+
+    n_off, off = one("off")
+    assert off["latent_cache"] is None
+    assert json.loads((tmp_path / "off" / "metrics.json").read_text())["latent_cache"] is None
+    n_first, first = one("first", "training.latent_cache=true", cache)
+    assert {k: v["status"] for k, v in first["latent_cache"].items()} == {
+        "train": "written",
+        "val": "written",
+    }
+    n_again, again = one("again", "training.latent_cache=true", cache)
+    assert {k: v["status"] for k, v in again["latent_cache"].items()} == {
+        "train": "hit",
+        "val": "hit",
+    }
+    assert again["latent_cache"]["train"]["verified_items"] == 8
+    # 64 train and 64 val items, training batches of 16: the writing run encodes each split once
+    # (8 batches); the reusing run only re-encodes its two 8-item spot checks.
+    assert (n_first, n_again) == (8, 2) and n_again < n_off
+    recorded = json.loads((tmp_path / "again" / "metrics.json").read_text())["latent_cache"]
+    assert recorded == again["latent_cache"] and Path(recorded["val"]["file"]).exists()
+
+    # The same seed, three cache states, the same loss curve and metrics.
+    base_losses, base_metrics = _numbers(tmp_path / "off")
+    for name in ("first", "again"):
+        losses, metrics = _numbers(tmp_path / name)
+        assert losses == pytest.approx(base_losses, rel=1e-6)
+        for task, values in base_metrics.items():
+            assert metrics[task] == pytest.approx(values, rel=1e-6)
+
+    # Another point of the grid (geometry, curvature, dimension, seed) reuses the same two files.
+    _, other = one(
+        "other",
+        "training.latent_cache=true",
+        cache,
+        "geometry=lorentz",
+        "geometry.curvature=-0.5",
+        "models.head.latent_dim=4",
+        "seed=2",
+    )
+    assert {v["status"] for v in other["latent_cache"].values()} == {"hit"}
+    assert other["latent_cache"]["train"]["key"] == first["latent_cache"]["train"]["key"]
+    assert len(list((tmp_path / "cache").glob("*.pt"))) == 2
+
+
+def test_disk_latent_cache_with_a_held_out_combination_and_all_tasks(tmp_path: Path) -> None:
+    """The whole train split is cached and the held-out rows are dropped afterwards, so the file
+    does not depend on what is held out of it and the head still never sees those rows."""
+    common = (
+        "tasks=all",
+        "data.n_branches=2",
+        "data.holdout_combinations=[[arm_b,grasp]]",
+        "training.epochs=2",
+    )
+    cached = (
+        "training.latent_cache=true",
+        f"training.latent_cache_dir={tmp_path / 'cache'}",
+    )
+    run(_compose(tmp_path / "off", *common))
+    first = run(_compose(tmp_path / "first", *common, *cached))
+    again = run(_compose(tmp_path / "again", *common, *cached))
+    assert first["n_train"] == again["n_train"] == 48
+    assert first["latent_cache"]["train"]["n_items"] == 64  # the split, not the seen subset
+    assert {v["status"] for v in again["latent_cache"].values()} == {"hit"}
+    base_losses, base_metrics = _numbers(tmp_path / "off")
+    for name in ("first", "again"):
+        losses, metrics = _numbers(tmp_path / name)
+        assert losses == pytest.approx(base_losses, rel=1e-5)
+        assert set(metrics) == set(base_metrics) and len(metrics) == 4
+        for task, values in base_metrics.items():
+            assert metrics[task] == pytest.approx(values, rel=1e-4, abs=1e-6, nan_ok=True)
+
+
+def test_disk_latent_cache_needs_cache_latents(tmp_path: Path) -> None:
+    cfg = _compose(
+        tmp_path,
+        "training.latent_cache=true",
+        "training.cache_latents=false",
+        f"training.latent_cache_dir={tmp_path / 'cache'}",
+    )
+    with pytest.raises(ValueError, match="cache_latents"):
+        run(cfg)
+    assert not (tmp_path / "metrics.json").exists() and not (tmp_path / "cache").exists()
+
+
+def test_the_sweeps_share_latents_and_the_smoke_run_does_not(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("baseline_euclidean", "poincare_sweep", "lorentz_sweep"):
+        exp = OmegaConf.load(Path(CONFIG_DIR) / "experiments" / f"{name}.yaml")
+        assert exp.training.latent_cache is True, name
+    cfg = _compose(tmp_path)
+    assert cfg.training.latent_cache is False and cfg.training.latent_cache_verify == 8
+    monkeypatch.delenv("DATA_ROOT", raising=False)
+    assert cfg.training.latent_cache_dir == "data/latent_cache"
+    monkeypatch.setenv("DATA_ROOT", "/mnt/sets")
+    assert cfg.training.latent_cache_dir == "/mnt/sets/latent_cache"
+
+
+def test_blank_environment_variables_fall_back_to_the_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``cp .env.example .env`` leaves ``DATA_ROOT=`` and ``CKPT_ROOT=`` blank and the run scripts
+    export them: the data root resolved to ``/droid``, and a blank ``HWM_DEVICE`` to no device."""
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    for name in ("DATA_ROOT", "CKPT_ROOT", "HWM_DEVICE"):
+        monkeypatch.setenv(name, "")
+    out_dir = tmp_path / "run"
+    cfg = _compose(out_dir, "training.epochs=1", "training.save_head=true")
+    run(cfg)
+    payload = json.loads((out_dir / "metrics.json").read_text())
+    assert payload["provenance"]["device"] == "cpu"  # the config's device, not ""
+    head = Path(payload["head_checkpoint"])
+    assert head.parts[:3] == ("checkpoints", "predictors", "smoke") and head.exists()
+    assert "DATA_ROOT" not in os.environ  # so ``${oc.env:DATA_ROOT,data}`` takes its default
+    droid = _compose(out_dir, "data=droid")
+    assert droid.data.root == "data/droid"
+
+
+def test_baseline_runs_the_same_dimensions_seeds_and_training_as_the_sweeps() -> None:
+    """The report compares each curvature with the flat head at the same dimension and its
+    one-std rule needs two seeds on both sides; a baseline at one dimension and one seed (as it
+    was) could never be flagged and had no dimension curve."""
+    exp = {
+        name: OmegaConf.load(Path(CONFIG_DIR) / "experiments" / f"{name}.yaml")
+        for name in ("baseline_euclidean", "poincare_sweep", "lorentz_sweep")
+    }
+    grids = {name: dict(cfg.hydra.sweeper.params) for name, cfg in exp.items()}
+    base = grids["baseline_euclidean"]
+    assert set(base) == {"models.head.latent_dim", "seed"}  # the flat head has no curvature
+    assert len(str(base["seed"]).split(",")) >= 2
+    for name in ("poincare_sweep", "lorentz_sweep"):
+        assert set(grids[name]) == {*base, "geometry.curvature"}
+        for key in base:
+            assert grids[name][key] == base[key], (name, key)
+        assert exp[name].training == exp["baseline_euclidean"].training, name
+    assert grids["poincare_sweep"] == grids["lorentz_sweep"]
+    assert all(cfg.hydra.mode == "MULTIRUN" for cfg in exp.values())
+
+
 def test_encoder_stays_frozen(tmp_path: Path) -> None:
     """The frozen-encoder invariant: build_encoder refuses frozen=false and assert_frozen catches drift."""
     from hyperbolic_world_model.models.registry import build_encoder

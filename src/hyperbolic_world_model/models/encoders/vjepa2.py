@@ -44,6 +44,7 @@ from torch import Tensor, nn
 
 from hyperbolic_world_model.geometry.euclidean import Euclidean
 from hyperbolic_world_model.models.encoders import EncoderOutput, FrozenEncoder
+from hyperbolic_world_model.paths import ckpt_root
 
 HUB_REPO = "facebookresearch/vjepa2"
 #: Commit of the upstream repository whose ``hubconf`` and model code this wrapper was written against.
@@ -276,11 +277,7 @@ def load_vjepa2_ac(
     """
     encoder, predictor = _hub_load(hub_repo, hub_ref, pretrained=False)
     if pretrained:
-        cache = (
-            Path(cache_dir)
-            if cache_dir
-            else Path(os.environ.get("CKPT_ROOT") or "checkpoints") / "encoders" / "vjepa2_ac"
-        )
+        cache = Path(cache_dir) if cache_dir else ckpt_root() / "encoders" / "vjepa2_ac"
         cache.mkdir(parents=True, exist_ok=True)
         state = torch.hub.load_state_dict_from_url(
             checkpoint_url, model_dir=str(cache), map_location="cpu"

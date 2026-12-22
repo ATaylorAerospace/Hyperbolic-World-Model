@@ -15,7 +15,7 @@ long-horizon-consistency and compositional-generalisation tasks.
 Layout under ``DATA_ROOT/cosmos3_generated/``::
 
     rollouts/<prompt_id>/<branch_id>/frames.npz    frames uint8 (T, H, W, 3), actions float32 (T-1, a)
-    rollouts/<prompt_id>/<branch_id>/rollout.mp4   optional preview (only if torchvision is importable)
+    rollouts/<prompt_id>/<branch_id>/rollout.mp4   optional preview (written with the ffmpeg CLI when it is installed)
     rollouts/<prompt_id>/<branch_id>/meta.json     labels, seed, model, generation settings
     latents/<prompt_id>/<branch_id>.npz            tokenizer latents float16 (T', D) + meta
     manifest.jsonl                                 one line per rollout (source of truth for the dataset)
@@ -29,10 +29,10 @@ DEFAULT_SUBDIR = "cosmos3_generated"
 
 
 def default_root(data_root: str | Path | None = None) -> Path:
-    """``DATA_ROOT/cosmos3_generated`` (``DATA_ROOT`` from the environment, default ``data``)."""
-    import os
+    """``DATA_ROOT/cosmos3_generated`` (``DATA_ROOT`` from the environment; ``data`` if unset or blank)."""
+    from hyperbolic_world_model.paths import data_root as env_data_root
 
-    base = Path(data_root) if data_root is not None else Path(os.environ.get("DATA_ROOT") or "data")
+    base = Path(data_root) if data_root is not None else env_data_root()
     return base / DEFAULT_SUBDIR
 
 

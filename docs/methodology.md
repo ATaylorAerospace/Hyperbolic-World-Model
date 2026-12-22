@@ -31,7 +31,12 @@ curve; "best curvature" is reported alongside the curve, never instead of it. Th
 `requires_grad=False` and in `eval()` mode. `FrozenEncoder.assert_frozen` runs before the first
 optimiser step and before any checkpoint is written; only the predictor head's state dict is ever
 saved. `build_encoder` refuses a config with `encoder.frozen: false`. The test
-`tests/test_smoke_experiment.py::test_encoder_stays_frozen` enforces both.
+`tests/test_smoke_experiment.py::test_encoder_stays_frozen` enforces both. Because the encoder is
+frozen its outputs are the same in every run of a sweep, and the sweeps keep them on disk
+(`training.latent_cache`). A cached latent is only ever used with the encoder and data it was
+computed from: the file is named by a fingerprint of both, a sample is re-encoded and compared on
+every reuse, and each run records whether it wrote or reused the file
+(`docs/reproducibility.md`).
 
 ## Why hyperbolic space might help a world model
 
@@ -96,8 +101,12 @@ either outcome is visible.
 - **Metric.** `divergence_spearman`: Spearman correlation, pooled over pairs and horizons,
   between the geodesic distance of the two open-loop rollouts (`latent_divergence`, in the head's
   geometry) and the Euclidean distance between the frozen encoder's outputs for the two generated
-  frames (`encoder_divergence`, the encoder's own space); the per-horizon correlation is in the
-  curves. `saturation_horizon`: first horizon at which the mean latent divergence reaches 95% of
+  frames (`encoder_divergence`, the encoder's own space). Both divergences grow with the horizon,
+  so the pooled value is high for any head whose rollouts drift apart over time, whether or not
+  it ranks the pairs correctly. `divergence_spearman_within_horizon` removes that shared trend:
+  it is the mean over horizons of the correlation across pairs at a fixed horizon (the
+  per-horizon values are in the curves). The two are read together; a high pooled value with a
+  within-horizon value near zero is the horizon trend alone. `saturation_horizon`: first horizon at which the mean latent divergence reaches 95% of
   its maximum (later is better). `embedded_divergence` (the embedded true frames) and
   `pixel_divergence` (frame RMSE) are reported as controls.
 - **Branch collapse.** A head can fail by rolling distinct action sequences toward one mean
@@ -152,6 +161,10 @@ axis). The headline claim, if the hypothesis holds, is "hyperbolic reaches error
 - A difference counts only if it exceeds one std of the seeds at both configurations.
 - The Euclidean baseline is run with the same head architecture, optimiser, schedule, latent
   dimensions and seeds as the hyperbolic heads; only the manifold differs.
+  `configs/experiments/baseline_euclidean.yaml` is a multirun over the same
+  `latent_dim x seed` grid as the two sweeps, with the same training block
+  (`tests/test_smoke_experiment.py` compares the three files), so every hyperbolic cell has a
+  flat cell at the same dimension with the same number of seeds.
 - The embedding from encoder space onto the manifold is a frozen seeded projection in phase 1, so
   no geometry can "win" by collapsing its embedding. A learnable embedding with an anti-collapse
   regulariser is a phase-3 ablation, reported separately.

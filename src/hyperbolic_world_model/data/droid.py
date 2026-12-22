@@ -13,6 +13,10 @@ TODO(phase 2):
     * Action statistics computed once over the train split and cached to ``DATA_ROOT/droid/action_stats.pt``.
     * Metadata extraction (language instruction -> task; robot id -> embodiment; skill label ->
       primitive) feeding :mod:`hyperbolic_world_model.data.hierarchies`.
+    * ``fingerprint()``: a digest of the episode files and window settings, as
+      :meth:`Cosmos3TrajectoryDataset.fingerprint` gives, so the on-disk latent cache
+      (:mod:`hyperbolic_world_model.training.latent_cache`) need not read and hash every window
+      of every run to know the data is unchanged.
 """
 
 from __future__ import annotations

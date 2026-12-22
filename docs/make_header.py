@@ -397,6 +397,7 @@ spaced(2420 - 240, 620, "CURVATURE SWEEP", font(24, bold=True), TEAL, 3, anchor=
 text(2420, 664, "K ∈ {−0.1, −0.25, −0.5, −1, −2, −4}", font(23, mono=True), AMBER, anchor="rm")
 text(2420, 698, "dim ∈ {8, 16, 32, 64, 128}", font(23, mono=True), AMBER, anchor="rm")
 text(2420, 732, "seeds {0, 1, 2}  ·  mean ± std", font(23, mono=True), AMBER, anchor="rm")
+text(2420, 766, "flat baseline: same dims × seeds", font(21, mono=True), SOFT, anchor="rm")
 text(2420, 800, "Sarkar (2011): trees embed in H²", font(21), DIM, anchor="rm")
 text(2420, 828, "with distortion 1 + ε; flat space", font(21), DIM, anchor="rm")
 text(2420, 856, "needs dimension growing with the tree", font(21), DIM, anchor="rm")
@@ -407,15 +408,16 @@ checks = [
     "Encoders frozen: assert_frozen before every optimiser step and checkpoint",
     "Curvature swept, never fixed: the table always shows the whole curve",
     "Identical heads by construction: same seed, same weights, geodesic units",
+    "Latents encoded once per sweep: fingerprinted, re-checked on reuse",
 ]
-y = 1140
+y = 1128
 for line in checks:
     text(80, y, "✔", font(26, bold=True), GREEN)
     text(118, y, line, font(25), WHITE)
-    y += 46
+    y += 42
 text(
     80,
-    1294,
+    1302,
     "hyperbolic head on the flat manifold == Euclidean head, exactly (tested)",
     font(23, mono=True),
     AMBER,
@@ -432,7 +434,7 @@ for label in ("Poincaré ball", "Lorentz hyperboloid", "Euclidean baseline"):
     )
     text(x + w / 2, 1158, label, pill_font, WHITE, anchor="mm")
     x += w + 22
-text(1470, 1232, "524 tests · 4 metrics · 4 tasks · 3 geometries", font(24, mono=True), WHITE)
+text(1470, 1232, "578 tests · 4 metrics · 4 tasks · 3 geometries", font(24, mono=True), WHITE)
 text(
     1470,
     1270,

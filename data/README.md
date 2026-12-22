@@ -19,8 +19,10 @@ data/
 │   ├── latents/<prompt_id>/<branch_id>.npz
 │   ├── manifest.jsonl          # one line per rollout; the dataset reads only this
 │   └── generation_plan.json    # from --dry-run
-└── hierarchies/
-    └── droid_tree.json         # embodiment > task > primitive tree built by data/hierarchies.py
+├── hierarchies/
+│   └── droid_tree.json         # embodiment > task > primitive tree built by data/hierarchies.py
+└── latent_cache/               # written when training.latent_cache is on (the sweeps): <key>.pt per
+                                #   (encoder, data, split); safe to delete, the next run encodes again
 ```
 
 Populate with:

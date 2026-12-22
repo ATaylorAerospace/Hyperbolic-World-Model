@@ -11,7 +11,7 @@ outputs/
 ├── poincare_sweep/             # one sub-directory per (curvature, dimension, seed)
 ├── lorentz_sweep/
 │   └── geometry=lorentz,K=-1.0,dim=64,seed=0/
-│       ├── metrics.json        # geometry, curvature, latent_dim, seed + {task: {metric: value}} in the model's native geometry
+│       ├── metrics.json        # geometry, curvature, latent_dim, seed, provenance, latent-cache record + {task: {metric: value}} in the model's native geometry
 │       ├── config.yaml         # fully resolved Hydra config
 │       ├── latent_rollout_curves.csv               # error vs horizon (+ static baseline, normalised)
 │       ├── hierarchy_reconstruction_curves.csv     # dist0 vs tree depth

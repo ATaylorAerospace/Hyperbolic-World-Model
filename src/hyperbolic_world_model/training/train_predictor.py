@@ -21,6 +21,10 @@ Invariants enforced here (see docs/methodology.md):
       quietly leave out of its means.
     * ``metrics.json`` is written once, through a temporary file, with the device and the
       package versions the run used; ``config.yaml`` is saved with every interpolation resolved.
+    * with ``training.latent_cache`` the encoder outputs of each split are kept on disk and
+      shared by every run with the same encoder and data (``training/latent_cache.py``): the
+      file is named by a fingerprint of both, spot-checked on every reuse, and ``metrics.json``
+      records whether the run wrote, reused or replaced it.
 """
 
 from __future__ import annotations
@@ -44,11 +48,14 @@ from torch.utils.data import DataLoader, Dataset, Subset, TensorDataset
 from hyperbolic_world_model.data import build_dataset
 from hyperbolic_world_model.data.synthetic import collate
 from hyperbolic_world_model.models.registry import ModelBundle, build_model
+from hyperbolic_world_model.paths import ckpt_root, device_override, drop_blank_env
 from hyperbolic_world_model.tasks import Task, build_task
+from hyperbolic_world_model.tasks.base import EncoderCache
 from hyperbolic_world_model.tasks.compositional_generalization import (
     normalise_holdout,
     split_dataset_by_combination,
 )
+from hyperbolic_world_model.training.latent_cache import build_latent_store
 from hyperbolic_world_model.training.riemannian_optim import build_optimizer
 
 log = logging.getLogger(__name__)
@@ -143,7 +150,16 @@ def encode_dataset(
     ViT-g the encoder forward dominates a head-training step. Latents live on ``device``.
     """
     bundle.encoder.assert_frozen()
-    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, collate_fn=collate)
+    # The loader carries its own generator so this pass takes nothing from the global one: the
+    # head's data order is then the same whether the latents were encoded here or read from the
+    # on-disk cache (training/latent_cache.py).
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        collate_fn=collate,
+        generator=torch.Generator(),
+    )
     zs, acts = [], []
     for batch in loader:
         zs.append(bundle.encoder.encode(batch["frames"].to(device)))
@@ -151,12 +167,20 @@ def encode_dataset(
     return TensorDataset(torch.cat(zs), torch.cat(acts))
 
 
-def train(bundle: ModelBundle, dataset, cfg: DictConfig, device: str) -> list[dict[str, float]]:
+def train(
+    bundle: ModelBundle,
+    dataset,
+    cfg: DictConfig,
+    device: str,
+    encoded: TensorDataset | None = None,
+) -> list[dict[str, float]]:
     """Optimise the head only. Returns a per-epoch log.
 
     With ``training.cache_latents`` (default true) the dataset is encoded once by
     :func:`encode_dataset` and the epochs iterate over cached latents; otherwise frames are
-    re-encoded every step (only useful when the latents do not fit in memory).
+    re-encoded every step (only useful when the latents do not fit in memory). ``encoded`` is the
+    already encoded ``(latents, actions)`` of ``dataset`` (from the on-disk latent cache); when
+    given, the encoder is not run at all.
     """
     bundle.encoder.assert_frozen()
     head = bundle.predictor.train()
@@ -167,10 +191,12 @@ def train(bundle: ModelBundle, dataset, cfg: DictConfig, device: str) -> list[di
     )
     batch_size = int(cfg.training.batch_size)
     cache = bool(cfg.training.get("cache_latents", True))
+    if encoded is not None and not cache:
+        raise ValueError("pre-encoded latents were passed but training.cache_latents is off")
     if cache:
-        loader = DataLoader(
-            encode_dataset(bundle, dataset, batch_size, device), batch_size=batch_size, shuffle=True
-        )
+        if encoded is None:
+            encoded = encode_dataset(bundle, dataset, batch_size, device)
+        loader = DataLoader(encoded, batch_size=batch_size, shuffle=True)
     else:
         loader = DataLoader(
             dataset, batch_size=batch_size, shuffle=True, collate_fn=collate, drop_last=False
@@ -215,13 +241,28 @@ def evaluate(
     cfg: DictConfig,
     device: str,
     tasks: list[Task] | None = None,
+    encoded: torch.Tensor | None = None,
 ) -> list[Any]:
-    """Run every task listed in ``cfg.tasks`` (or the pre-built ``tasks``) and return the results."""
+    """Run every task listed in ``cfg.tasks`` (or the pre-built ``tasks``) and return the results.
+
+    With ``training.cache_latents`` (default true) the tasks share one :class:`EncoderCache`, so
+    the frozen encoder runs over the evaluation data once instead of once per task. ``encoded``
+    is the ``(N, T, D)`` encoder output of every item of ``dataset`` (from the on-disk latent
+    cache); when given, the shared cache starts full and the tasks that stream the dataset do not
+    run the encoder.
+    """
     out = []
-    for task in build_tasks(cfg) if tasks is None else tasks:
-        res = task.run(bundle, dataset, device=device)
-        log.info("task %s (%s, K=%s): %s", res.task, res.geometry, res.curvature, res.metrics)
-        out.append(res)
+    if bool(cfg.training.get("cache_latents", True)):
+        bundle.encoder_cache = EncoderCache(dataset)
+        if encoded is not None:
+            bundle.encoder_cache.put(dataset, range(len(dataset)), encoded)
+    try:
+        for task in build_tasks(cfg) if tasks is None else tasks:
+            res = task.run(bundle, dataset, device=device)
+            log.info("task %s (%s, K=%s): %s", res.task, res.geometry, res.curvature, res.metrics)
+            out.append(res)
+    finally:
+        bundle.encoder_cache = None  # the latents are only valid for this dataset and this call
     return out
 
 
@@ -282,6 +323,7 @@ def write_outputs(
     results,
     n_train: int | None = None,
     device: str | None = None,
+    latent_cache: dict[str, Any] | None = None,
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     # Resolved, so the file records the values the run used (the seed behind ``${seed}``, the
@@ -296,6 +338,9 @@ def write_outputs(
         "model": bundle.name,
         "n_train": n_train,
         "provenance": provenance(device),
+        # Per split: the cache key, the file and whether it was written, a hit or replaced;
+        # null when the run encoded its own latents (training.latent_cache off).
+        "latent_cache": latent_cache,
         "train_history": history,
         "tasks": {r.task: r.to_json_dict() for r in results},
     }
@@ -306,12 +351,7 @@ def write_outputs(
         bundle.encoder.assert_frozen()
         # One file per run: the sweep's 90 runs share experiment_name, so the output_dir leaf
         # (geometry=...,K=...,dim=...,seed=...) keeps them from overwriting each other.
-        ckpt_dir = (
-            Path(os.environ.get("CKPT_ROOT") or "checkpoints")
-            / "predictors"
-            / cfg.experiment_name
-            / Path(cfg.output_dir).name
-        )
+        ckpt_dir = ckpt_root() / "predictors" / cfg.experiment_name / Path(cfg.output_dir).name
         ckpt_dir.mkdir(parents=True, exist_ok=True)
         ckpt_path = ckpt_dir / "head.pt"
         torch.save(bundle.predictor.state_dict(), ckpt_path)
@@ -322,8 +362,12 @@ def write_outputs(
 
 def run(cfg: DictConfig) -> dict[str, Any]:
     """Programmatic entry point (used by ``tests/test_smoke_experiment.py``)."""
-    device = os.environ.get("HWM_DEVICE", cfg.get("device", "cpu"))
+    # Before any config value is read: a blank DATA_ROOT (the .env template exported as is) must
+    # fall back to the ``oc.env`` default rather than resolve the data root to "/droid".
+    drop_blank_env()
+    device = device_override() or cfg.get("device", "cpu")
     set_seed(int(cfg.seed))
+    store = build_latent_store(cfg.training)  # a contradictory cache config fails here, early
     tasks = build_tasks(cfg)
     train_ds = build_dataset(cfg.data, split="train")
     eval_ds = build_dataset(cfg.data, split="val")
@@ -336,15 +380,42 @@ def run(cfg: DictConfig) -> dict[str, Any]:
             f"the training split of data={cfg.data.name} is empty; there is nothing to train on"
         )
     bundle = build_model(cfg, action_dim=int(train_ds.action_dim), device=device)
-    history = train(bundle, train_subset, cfg, device)
-    results = evaluate(bundle, eval_ds, cfg, device, tasks=tasks)
+    encoded_train, encoded_eval, cache_info = None, None, None
+    if store is not None:
+        batch_size, seed = int(cfg.training.batch_size), int(cfg.seed)
+        # The whole split is cached, whatever is held out of it, so one file serves every run.
+        cached = store.fetch(
+            bundle, train_ds, cfg.models, cfg.data, "train", batch_size, device, seed
+        )
+        rows = list(train_subset.indices) if isinstance(train_subset, Subset) else slice(None)
+        encoded_train = TensorDataset(
+            cached.latents[rows].to(device), cached.actions[rows].to(device)
+        )
+        cache_info = {"train": cached.info}
+        if tasks and len(eval_ds) > 0:
+            cached = store.fetch(
+                bundle, eval_ds, cfg.models, cfg.data, "val", batch_size, device, seed
+            )
+            encoded_eval, cache_info["val"] = cached.latents, cached.info
+    history = train(bundle, train_subset, cfg, device, encoded=encoded_train)
+    results = evaluate(bundle, eval_ds, cfg, device, tasks=tasks, encoded=encoded_eval)
     out_dir = Path(cfg.output_dir)
-    write_outputs(out_dir, cfg, bundle, history, results, n_train=len(train_subset), device=device)
+    write_outputs(
+        out_dir,
+        cfg,
+        bundle,
+        history,
+        results,
+        n_train=len(train_subset),
+        device=device,
+        latent_cache=cache_info,
+    )
     return {
         "history": history,
         "results": results,
         "output_dir": str(out_dir),
         "n_train": len(train_subset),
+        "latent_cache": cache_info,
     }
 
 
