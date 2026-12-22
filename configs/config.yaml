@@ -22,6 +22,9 @@ training:
   grad_clip: 1.0
   save_head: true
   cache_latents: true            # encode the dataset once with the frozen encoder, then train on cached latents
+  latent_cache: false            # also keep each split's encoder outputs on disk and reuse them across runs (the sweeps turn this on)
+  latent_cache_dir: ${oc.env:DATA_ROOT,data}/latent_cache
+  latent_cache_verify: 8         # items re-encoded and compared on every reuse; a mismatch re-encodes the split and replaces the file
 
 hydra:
   run:

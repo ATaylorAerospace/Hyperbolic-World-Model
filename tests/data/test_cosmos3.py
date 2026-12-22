@@ -856,3 +856,53 @@ def test_dataset_refuses_a_manifest_that_mixes_action_dimensions(generated: Path
     g.write_manifest(generated, records)
     with pytest.raises(ValueError, match="mixes action dimensions"):
         Cosmos3TrajectoryDataset(generated, horizon=4)
+
+
+# ---------------------------------------------------------------------------- latent-cache fingerprint
+def test_dataset_fingerprint_follows_the_rollout_files_and_the_windows(tmp_path: Path) -> None:
+    """The on-disk latent cache names its files by this digest: it must change with anything
+    that changes an item, and with nothing else."""
+    from tests.tasks.helpers import write_cosmos_fixture
+
+    root = write_cosmos_fixture(tmp_path / "gen", n_prompts=4, n_branches=2, n_frames=7, size=8)
+
+    def fp(**kw) -> str:
+        return Cosmos3TrajectoryDataset(root, **{"horizon": 3, "split": "all", **kw}).fingerprint()
+
+    base = fp()
+    assert base == fp() and len(base) == 64  # a second load of the same files agrees
+    ds = Cosmos3TrajectoryDataset(root, horizon=3, split="all")
+    assert ds.fingerprint() is ds.fingerprint()  # hashed once per object
+    # Anything that changes what an item holds changes the digest.
+    assert (
+        len({base, fp(horizon=2), fp(stride=2), fp(image_size=4), fp(normalise_actions=False)}) == 5
+    )
+    # Metadata that never reaches an item does not: the latents path is filled in later.
+    records = g.read_manifest(root)
+    records[0]["latents_path"] = "latents/ep0/b0.npz"
+    records[0]["generated_at"] = "2026-01-01T00:00:00+00:00"
+    g.write_manifest(root, records)
+    assert fp() == base
+    # A regenerated rollout: same name, same shape, other pixels.
+    target = root / records[3]["frames_path"]
+    with np.load(target) as z:
+        frames, actions = z["frames"].copy(), z["actions"].copy()
+    frames[2, 0, 0, 0] ^= 0xFF
+    np.savez_compressed(target, frames=frames, actions=actions)
+    changed = fp()
+    assert changed != base
+    # And other actions in one rollout (they also move the normalisation statistics).
+    np.savez_compressed(target, frames=frames, actions=actions + 1.0)
+    assert fp() not in {base, changed}
+
+
+def test_dataset_fingerprint_differs_between_splits(tmp_path: Path) -> None:
+    from tests.tasks.helpers import write_cosmos_fixture
+
+    root = write_cosmos_fixture(tmp_path / "gen", n_prompts=12, n_branches=1, n_frames=6, size=8)
+    prints = {}
+    for split in ("train", "val", "test", "all"):
+        ds = Cosmos3TrajectoryDataset(root, horizon=3, split=split)
+        if len(ds):
+            prints[split] = ds.fingerprint()
+    assert len(prints) >= 3 and len(set(prints.values())) == len(prints)

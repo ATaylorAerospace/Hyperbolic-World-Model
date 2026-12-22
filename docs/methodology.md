@@ -31,7 +31,12 @@ curve; "best curvature" is reported alongside the curve, never instead of it. Th
 `requires_grad=False` and in `eval()` mode. `FrozenEncoder.assert_frozen` runs before the first
 optimiser step and before any checkpoint is written; only the predictor head's state dict is ever
 saved. `build_encoder` refuses a config with `encoder.frozen: false`. The test
-`tests/test_smoke_experiment.py::test_encoder_stays_frozen` enforces both.
+`tests/test_smoke_experiment.py::test_encoder_stays_frozen` enforces both. Because the encoder is
+frozen its outputs are the same in every run of a sweep, and the sweeps keep them on disk
+(`training.latent_cache`). A cached latent is only ever used with the encoder and data it was
+computed from: the file is named by a fingerprint of both, a sample is re-encoded and compared on
+every reuse, and each run records whether it wrote or reused the file
+(`docs/reproducibility.md`).
 
 ## Why hyperbolic space might help a world model
 

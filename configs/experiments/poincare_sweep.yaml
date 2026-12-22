@@ -17,6 +17,7 @@ training:
   weight_decay: 0.01
   grad_clip: 1.0
   save_head: true
+  latent_cache: true             # the frozen encoder's outputs are identical in every run of the grid: encode once, reuse
 
 hydra:
   mode: MULTIRUN

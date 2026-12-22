@@ -109,6 +109,7 @@ class Cosmos3TrajectoryDataset(Dataset):
         self.split = split
         self.cache = cache
         self._cache: dict[int, tuple[Tensor, Tensor]] = {}
+        self._fingerprint: str | None = None
 
         keep = self._split_indices(split, split_fractions)
         if not keep:
@@ -244,6 +245,38 @@ class Cosmos3TrajectoryDataset(Dataset):
         if self.cache:
             self._cache[rollout] = (frames, actions)
         return frames, actions
+
+    def fingerprint(self) -> str:
+        """Hex digest of everything that decides this dataset's items, for the latent cache.
+
+        Hashes the bytes of every rollout file a window reads, so regenerated rollouts are
+        different data whatever their names and timestamps say, together with the windows, the
+        horizon, the resize and the action statistics (which come from the train split's rollouts
+        and so change when *those* files do). Computed once per dataset object.
+        """
+        if self._fingerprint is None:
+            import hashlib
+
+            h = hashlib.blake2b(digest_size=32)
+            stats = self.action_stats
+            h.update(
+                repr(
+                    (
+                        self.effective_horizon,
+                        tuple(self.image_size) if self.image_size is not None else None,
+                        None if stats is None else (stats.mean.tolist(), stats.std.tolist()),
+                        [(w.rollout, w.start) for w in self.windows],
+                    )
+                ).encode()
+            )
+            for rollout in sorted({w.rollout for w in self.windows}):
+                rec = self.records[rollout]
+                h.update(f"|{rollout}|{rec['prompt_id']}|{rec['branch_id']}|".encode())
+                with (self.root / rec["frames_path"]).open("rb") as f:
+                    while chunk := f.read(1 << 20):
+                        h.update(chunk)
+            self._fingerprint = h.hexdigest()
+        return self._fingerprint
 
     def latents(self, idx: int) -> tuple[np.ndarray, dict[str, Any]]:
         """Tokenizer latents ``(T', D)`` of the rollout behind item ``idx`` (requires extract_latents)."""
