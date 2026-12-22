@@ -41,6 +41,8 @@ class ModelBundle:
     manifold: Manifold
     name: str
     reference_predictor: nn.Module | None = None
+    #: A ``tasks.base.EncoderCache`` while an evaluation runs (set by the trainer), else ``None``.
+    encoder_cache: Any | None = None
 
 
 def _as_dict(cfg: Mapping[str, Any] | Any) -> dict[str, Any]:

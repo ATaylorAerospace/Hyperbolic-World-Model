@@ -88,6 +88,50 @@ class EmbeddedBatch:
     indices: list[int]
 
 
+class EncoderCache:
+    """Frozen-encoder outputs of one dataset's items, kept on the CPU for one evaluation.
+
+    The encoder is frozen, so its output for an item is the same whichever task asks for it.
+    Without a cache every task that streams the evaluation set through
+    :meth:`Task.iter_embedded` repeats the same forward pass (three passes of the 1B-parameter
+    ViT-g with ``tasks=all``). ``training/train_predictor.py::evaluate`` attaches one cache to
+    the bundle for the duration of the evaluation, following ``training.cache_latents``.
+
+    The cache is tied to the dataset object it was created for: asking it about any other dataset
+    is a miss and stores nothing, so item indices can never be confused across datasets.
+    """
+
+    def __init__(self, dataset: Dataset) -> None:
+        self.dataset = dataset
+        self._items: dict[int, Tensor] = {}
+        #: Batches served from the cache and batches the encoder had to compute.
+        self.hits = 0
+        self.misses = 0
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def get(self, dataset: Dataset, indices: Sequence[int]) -> Tensor | None:
+        """``(B, T, D)`` cached outputs for ``indices``, or ``None`` unless every one is cached."""
+        if dataset is not self.dataset or any(int(i) not in self._items for i in indices):
+            self.misses += 1
+            return None
+        self.hits += 1
+        return torch.stack([self._items[int(i)] for i in indices])
+
+    def put(self, dataset: Dataset, indices: Sequence[int], encoded: Tensor) -> None:
+        """Store the encoder outputs ``encoded[k]`` of item ``indices[k]`` (detached, on the CPU)."""
+        if dataset is not self.dataset:
+            return
+        if len(indices) != encoded.shape[0]:
+            raise ValueError(
+                f"{len(indices)} indices for {encoded.shape[0]} encoded items; the cache needs one "
+                "index per item"
+            )
+        for i, row in zip(indices, encoded.detach().cpu(), strict=True):
+            self._items[int(i)] = row
+
+
 class Task(ABC):
     """A task is a callable that evaluates a bundle on a dataset."""
 
@@ -135,26 +179,36 @@ class Task(ABC):
         """Stream ``dataset`` through the frozen encoder and the head's embedding.
 
         Asserts the encoder is frozen first and puts the head in eval mode; both are invariants
-        every task relies on.
+        every task relies on. When the bundle carries an :class:`EncoderCache` for this dataset,
+        a batch whose items were all encoded before skips the encoder; the head's embedding is
+        always recomputed.
         """
         bundle.encoder.assert_frozen()
         head = bundle.predictor.eval()
+        cache: EncoderCache | None = getattr(bundle, "encoder_cache", None)
         idx = list(range(len(dataset))) if indices is None else list(indices)
         loader = Task.loader(dataset, batch_size, idx)
         offset = 0
         for batch in loader:
             frames = batch["frames"].to(device)
             actions = batch["actions"].to(device)
-            enc = bundle.encoder.encode(frames)  # (B, T, D)
-            z = head.embed(enc)  # (B, T, d) on the manifold
             n = frames.shape[0]
+            ids = idx[offset : offset + n]
+            enc = cache.get(dataset, ids) if cache is not None else None
+            if enc is None:
+                enc = bundle.encoder.encode(frames)  # (B, T, D)
+                if cache is not None:
+                    cache.put(dataset, ids, enc)
+            else:
+                enc = enc.to(device)
+            z = head.embed(enc)  # (B, T, d) on the manifold
             yield EmbeddedBatch(
                 latents=z,
                 encoder_latents=enc,
                 actions=actions,
                 frames=frames,
                 meta=batch["meta"],
-                indices=idx[offset : offset + n],
+                indices=ids,
             )
             offset += n
 
@@ -307,6 +361,7 @@ def spearman(a: Sequence[float] | Tensor, b: Sequence[float] | Tensor) -> float:
 
 __all__ = [
     "EmbeddedBatch",
+    "EncoderCache",
     "Task",
     "TaskResult",
     "check_batch_size",

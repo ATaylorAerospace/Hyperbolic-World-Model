@@ -77,6 +77,92 @@ def test_latent_cache_encodes_the_dataset_once(tmp_path: Path) -> None:
         assert calls["n"] == expected, (cache, calls["n"], expected)
 
 
+def test_evaluation_encodes_the_dataset_once_across_tasks(tmp_path: Path) -> None:
+    """Every task used to push the evaluation set through the frozen encoder again. With
+    ``cache_latents`` the rollout, hierarchy and compositional tasks share one pass; the
+    long-horizon task encodes its own branch windows."""
+    from hyperbolic_world_model.data import build_dataset
+    from hyperbolic_world_model.models.registry import build_model
+    from hyperbolic_world_model.training.train_predictor import build_tasks, evaluate
+
+    cfg = _compose(
+        tmp_path, "tasks=all", "data.n_branches=2", "data.holdout_combinations=[[arm_b,grasp]]"
+    )
+    ds = build_dataset(cfg.data, split="val")
+    calls, metrics = {}, {}
+    for cache in (True, False):
+        bundle = build_model(cfg, action_dim=ds.action_dim)
+        counter = {"n": 0}
+        orig = bundle.encoder.forward
+
+        def counting(frames, _orig=orig, _counter=counter):
+            _counter["n"] += 1
+            return _orig(frames)
+
+        bundle.encoder.forward = counting  # type: ignore[method-assign]
+        cfg.training.cache_latents = cache
+        results = evaluate(bundle, ds, cfg, "cpu", tasks=build_tasks(cfg))
+        assert bundle.encoder_cache is None  # dropped once the evaluation is over
+        calls[cache] = counter["n"]
+        metrics[cache] = {r.task: r.metrics for r in results}
+    per_pass = -(-len(ds) // 32)  # rollout, hierarchy and compositional tasks use batch_size 32
+    long_horizon = calls[True] - per_pass
+    assert long_horizon > 0
+    # Uncached: one pass for the rollout task, one for the hierarchy task, and the compositional
+    # task's seen and unseen subsets (each rounded up to whole batches).
+    assert calls[False] - long_horizon >= 3 * per_pass
+    assert calls[True] < calls[False]
+    for task, values in metrics[False].items():
+        assert set(values) == set(metrics[True][task])
+        for name, value in values.items():
+            assert metrics[True][task][name] == pytest.approx(
+                value, rel=1e-5, abs=1e-6, nan_ok=True
+            )
+
+
+def test_blank_environment_variables_fall_back_to_the_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``cp .env.example .env`` leaves ``DATA_ROOT=`` and ``CKPT_ROOT=`` blank and the run scripts
+    export them: the data root resolved to ``/droid``, and a blank ``HWM_DEVICE`` to no device."""
+    import os
+
+    monkeypatch.chdir(tmp_path)
+    for name in ("DATA_ROOT", "CKPT_ROOT", "HWM_DEVICE"):
+        monkeypatch.setenv(name, "")
+    out_dir = tmp_path / "run"
+    cfg = _compose(out_dir, "training.epochs=1", "training.save_head=true")
+    run(cfg)
+    payload = json.loads((out_dir / "metrics.json").read_text())
+    assert payload["provenance"]["device"] == "cpu"  # the config's device, not ""
+    head = Path(payload["head_checkpoint"])
+    assert head.parts[:3] == ("checkpoints", "predictors", "smoke") and head.exists()
+    assert "DATA_ROOT" not in os.environ  # so ``${oc.env:DATA_ROOT,data}`` takes its default
+    droid = _compose(out_dir, "data=droid")
+    assert droid.data.root == "data/droid"
+
+
+def test_baseline_runs_the_same_dimensions_seeds_and_training_as_the_sweeps() -> None:
+    """The report compares each curvature with the flat head at the same dimension and its
+    one-std rule needs two seeds on both sides; a baseline at one dimension and one seed (as it
+    was) could never be flagged and had no dimension curve."""
+    exp = {
+        name: OmegaConf.load(Path(CONFIG_DIR) / "experiments" / f"{name}.yaml")
+        for name in ("baseline_euclidean", "poincare_sweep", "lorentz_sweep")
+    }
+    grids = {name: dict(cfg.hydra.sweeper.params) for name, cfg in exp.items()}
+    base = grids["baseline_euclidean"]
+    assert set(base) == {"models.head.latent_dim", "seed"}  # the flat head has no curvature
+    assert len(str(base["seed"]).split(",")) >= 2
+    for name in ("poincare_sweep", "lorentz_sweep"):
+        assert set(grids[name]) == {*base, "geometry.curvature"}
+        for key in base:
+            assert grids[name][key] == base[key], (name, key)
+        assert exp[name].training == exp["baseline_euclidean"].training, name
+    assert grids["poincare_sweep"] == grids["lorentz_sweep"]
+    assert all(cfg.hydra.mode == "MULTIRUN" for cfg in exp.values())
+
+
 def test_encoder_stays_frozen(tmp_path: Path) -> None:
     """The frozen-encoder invariant: build_encoder refuses frozen=false and assert_frozen catches drift."""
     from hyperbolic_world_model.models.registry import build_encoder

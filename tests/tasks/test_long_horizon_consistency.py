@@ -19,6 +19,7 @@ from hyperbolic_world_model.tasks.long_horizon_consistency import (
     branch_separation,
     saturation_horizon,
     separation_log_error,
+    within_horizon_spearman,
 )
 from tests.tasks.helpers import (
     GEOMETRIES,
@@ -30,6 +31,7 @@ from tests.tasks.helpers import (
 
 METRICS = {
     "divergence_spearman",
+    "divergence_spearman_within_horizon",
     "divergence_spearman_pixels",
     "embedded_divergence_spearman",
     "saturation_horizon",
@@ -66,6 +68,26 @@ def test_saturation_horizon() -> None:
     for bad in ([math.nan, math.nan], [0.1, math.nan, 0.3], [0.1, math.inf]):
         with pytest.raises(ValueError, match="not finite"):
             saturation_horizon(bad, 0.95)
+
+
+def test_within_horizon_spearman_ignores_the_shared_horizon_trend() -> None:
+    """A pooled correlation rewards drifting apart over time; the within-horizon one does not."""
+    from hyperbolic_world_model.tasks.base import spearman
+
+    # Both quantities grow tenfold per horizon, but at every horizon the pair with the larger
+    # video divergence has the *smaller* latent divergence: the head ranks the pairs backwards.
+    video = [[1.0, 2.0, 3.0], [10.0, 20.0, 30.0], [100.0, 200.0, 300.0]]
+    latent = [[3.0, 2.0, 1.0], [30.0, 20.0, 10.0], [300.0, 200.0, 100.0]]
+    pooled = spearman([x for row in latent for x in row], [x for row in video for x in row])
+    assert pooled > 0.7  # the horizon trend alone makes the pooled correlation look good
+    assert within_horizon_spearman(latent, video) == pytest.approx(-1.0)
+    assert within_horizon_spearman(video, video) == pytest.approx(1.0)
+    # Undefined horizons (one pair, or a constant side) are left out; all undefined gives NaN.
+    assert within_horizon_spearman([[1.0], [1.0, 2.0]], [[5.0], [3.0, 4.0]]) == pytest.approx(1.0)
+    assert math.isnan(within_horizon_spearman([[1.0, 1.0]], [[2.0, 3.0]]))
+    assert math.isnan(within_horizon_spearman([], []))
+    with pytest.raises(ValueError, match="same horizons"):
+        within_horizon_spearman([[1.0, 2.0]], [])
 
 
 def test_branch_pairs_validation() -> None:
@@ -111,11 +133,16 @@ def test_run_on_in_memory_branches(geom: tuple[str, float]) -> None:
     )
     for key in (
         "divergence_spearman",
+        "divergence_spearman_within_horizon",
         "divergence_spearman_pixels",
         "embedded_divergence_spearman",
     ):
         assert -1 <= res.metrics[key] <= 1
     assert res.curves["spearman"].between(-1, 1).all()
+    # The within-horizon scalar is the mean of the per-horizon correlations in the curves.
+    assert res.metrics["divergence_spearman_within_horizon"] == pytest.approx(
+        res.curves["spearman"].mean()
+    )
 
 
 def test_static_head_has_zero_latent_divergence_and_undefined_correlation() -> None:
@@ -124,6 +151,7 @@ def test_static_head_has_zero_latent_divergence_and_undefined_correlation() -> N
     assert (res.curves["latent_divergence"] == 0).all()
     assert (res.curves["embedded_divergence"] > 0).all()  # the frames do differ
     assert math.isnan(res.metrics["divergence_spearman"])
+    assert math.isnan(res.metrics["divergence_spearman_within_horizon"])
     assert math.isnan(res.metrics["latent_divergence_growth"])
     assert res.metrics["saturation_horizon"] == 1
     # A static head is total branch collapse: zero separation, every pair collapsed, and a

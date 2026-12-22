@@ -17,6 +17,7 @@ from typing import Any
 
 from hyperbolic_world_model.tasks.base import (
     EmbeddedBatch,
+    EncoderCache,
     Task,
     TaskResult,
     check_batch_size,
@@ -53,6 +54,7 @@ __all__ = [
     "TASKS",
     "CompositionalGeneralizationTask",
     "EmbeddedBatch",
+    "EncoderCache",
     "HierarchyReconstructionTask",
     "LatentRolloutTask",
     "LongHorizonConsistencyTask",

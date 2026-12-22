@@ -26,10 +26,12 @@ jobs:
       - uses: astral-sh/setup-uv@v3
         with:
           enable-cache: true
+      # The dev group alone (ruff and pytest, no torch) at the versions in uv.lock, so CI formats
+      # with the same ruff as `uv run ruff` locally; `uvx ruff` takes whatever is newest.
       - name: Lint
-        run: uvx ruff check .
+        run: uv run --frozen --only-group dev ruff check .
       - name: Format check
-        run: uvx ruff format --check .
+        run: uv run --frozen --only-group dev ruff format --check .
 
   test:
     name: pytest (geometry, metrics, data, models, tasks, reporting; CPU)

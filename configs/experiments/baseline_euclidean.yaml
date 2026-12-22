@@ -1,16 +1,21 @@
 # @package _global_
 # Euclidean baseline: V-JEPA 2 (frozen) + Euclidean head on DROID, all tasks.
+# Run over the same latent dimensions and seeds as the hyperbolic sweeps (poincare_sweep.yaml,
+# lorentz_sweep.yaml): the report compares each curvature against the flat head at the same
+# dimension, its one-std rule needs at least two seeds on both sides, and the dimension-efficiency
+# table needs the flat curve over every dimension. Only curvature is absent from this grid.
+# tests/test_smoke_experiment.py checks the three grids and training blocks stay identical.
 defaults:
   - override /geometry: euclidean
   - override /models: vjepa2_ac
   - override /data: droid
   - override /tasks: all
+  - override /hydra/sweeper: basic
 
 experiment_name: baseline_euclidean
 models:
   head:
     type: euclidean
-    latent_dim: 64
 
 training:
   epochs: 30
@@ -19,3 +24,10 @@ training:
   weight_decay: 0.01
   grad_clip: 1.0
   save_head: true
+
+hydra:
+  mode: MULTIRUN
+  sweeper:
+    params:
+      models.head.latent_dim: 8,16,32,64,128
+      seed: 0,1,2

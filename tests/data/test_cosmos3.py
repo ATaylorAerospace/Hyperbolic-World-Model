@@ -140,6 +140,50 @@ def test_load_action_spec_validates(prompt_dir: tuple[Path, Path], tmp_path: Pat
         g.load_start_frame(tmp_path / "x.gif")
 
 
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("prompt_id", "../../escaped"),
+        ("prompt_id", "a/b"),
+        ("prompt_id", ".."),
+        ("prompt_id", ".hidden"),
+        ("prompt_id", ""),
+        ("prompt_id", "with space"),
+        ("branch_id", "b/0"),
+        ("branch_id", "..\\up"),
+    ],
+)
+def test_ids_must_be_safe_directory_names(
+    prompt_dir: tuple[Path, Path], tmp_path: Path, field: str, value: str
+) -> None:
+    """Ids become ``rollouts/<prompt_id>/<branch_id>/``: ``../../escaped`` used to write the
+    rollout outside the output root, and ``a/b`` could share a directory with another prompt."""
+    frames_dir, spec_path = prompt_dir
+    spec = json.loads(spec_path.read_text())
+    if field == "prompt_id":
+        spec["prompts"][0]["prompt_id"] = value
+    else:
+        spec["prompts"][0]["branches"][0]["branch_id"] = value
+    bad = tmp_path / "bad_ids.json"
+    bad.write_text(json.dumps(spec))
+    with pytest.raises(ValueError, match="not usable as a directory name"):
+        g.load_action_spec(bad, frames_dir)
+
+
+def test_ordinary_ids_are_accepted() -> None:
+    for value in ("ep0001", "b0", "pick-cup_v2.1", "0", "A.b-C_d"):
+        assert g.check_id("prompt_id", value) == value
+
+
+def test_parse_probe_size_tolerates_trailing_separators_and_extra_lines() -> None:
+    assert g.parse_probe_size("256,144\n") == (256, 144)
+    assert g.parse_probe_size("256,144,\n") == (256, 144)  # side data adds a trailing separator
+    assert g.parse_probe_size("\n640,480\n\n1,2\n") == (640, 480)  # first stream line wins
+    for bad in ("", "\n", "256\n", ",\n"):
+        with pytest.raises(RuntimeError, match="video size"):
+            g.parse_probe_size(bad)
+
+
 def test_branch_seed_is_deterministic_and_distinct() -> None:
     assert g.branch_seed(0, "ep0", "b0") == g.branch_seed(0, "ep0", "b0")
     assert g.branch_seed(0, "ep0", "b0") != g.branch_seed(0, "ep0", "b1")

@@ -57,6 +57,7 @@ HIGHER_IS_BETTER: frozenset[str] = frozenset(
         "map",
         "depth_spearman",
         "divergence_spearman",
+        "divergence_spearman_within_horizon",
         "divergence_spearman_pixels",
         "embedded_divergence_spearman",
         "saturation_horizon",

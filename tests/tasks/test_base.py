@@ -6,11 +6,13 @@ import math
 
 import pytest
 import torch
+from torch.utils.data import TensorDataset
 
 from hyperbolic_world_model.geometry import Euclidean, Lorentz, Manifold, PoincareBall
 from hyperbolic_world_model.tasks import (
     TASKS,
     CompositionalGeneralizationTask,
+    EncoderCache,
     HierarchyReconstructionTask,
     LatentRolloutTask,
     LongHorizonConsistencyTask,
@@ -105,6 +107,64 @@ def test_iter_embedded_streams_manifold_points_with_metadata(geom: tuple[str, fl
     assert len(sub) == 1 and sub[0].indices == [7, 2, 5]
     assert torch.allclose(sub[0].latents[1], batches[0].latents[2])
     assert not bundle.predictor.training
+
+
+def _count_encoder_calls(bundle) -> dict[str, int]:
+    calls = {"n": 0}
+    orig = bundle.encoder.forward
+
+    def counting(frames):
+        calls["n"] += 1
+        return orig(frames)
+
+    bundle.encoder.forward = counting  # type: ignore[method-assign]
+    return calls
+
+
+def test_encoder_cache_serves_only_fully_cached_batches_of_its_own_dataset() -> None:
+    ds, other = TensorDataset(torch.zeros(4, 1)), TensorDataset(torch.zeros(4, 1))
+    cache = EncoderCache(ds)
+    enc = torch.arange(24, dtype=torch.float32).reshape(3, 2, 4)
+    assert cache.get(ds, [0, 1, 2]) is None and len(cache) == 0
+    cache.put(ds, [5, 2, 7], enc)
+    assert len(cache) == 3
+    assert torch.equal(cache.get(ds, [7, 5]), enc[[2, 0]])  # any order, any subset
+    assert cache.get(ds, [5, 6]) is None  # one item missing: the whole batch is recomputed
+    assert cache.get(other, [5, 2]) is None  # indices of another dataset never match
+    cache.put(other, [0], enc[:1])
+    assert len(cache) == 3  # and are never stored
+    assert (cache.hits, cache.misses) == (1, 3)
+    with pytest.raises(ValueError, match="one index per item"):
+        cache.put(ds, [0, 1], enc)
+    grad = torch.ones(1, 2, 4, requires_grad=True)
+    cache.put(ds, [9], grad * 2)
+    assert not cache.get(ds, [9]).requires_grad  # stored detached
+
+
+@pytest.mark.parametrize("geom", GEOMETRIES)
+def test_iter_embedded_reuses_cached_encoder_outputs(geom: tuple[str, float]) -> None:
+    bundle, ds = tiny_bundle(*geom), synthetic_dataset(n_episodes=10, horizon=3)
+    plain = list(Task.iter_embedded(bundle, ds, batch_size=4))
+    calls = _count_encoder_calls(bundle)
+    bundle.encoder_cache = EncoderCache(ds)
+    first = list(Task.iter_embedded(bundle, ds, batch_size=4))
+    assert calls["n"] == 3 and len(bundle.encoder_cache) == 10
+    # Same batches again, then a different batching and a subset: no further encoder call.
+    second = list(Task.iter_embedded(bundle, ds, batch_size=4))
+    regrouped = list(Task.iter_embedded(bundle, ds, batch_size=5))
+    sub = list(Task.iter_embedded(bundle, ds, batch_size=8, indices=[7, 2, 5]))
+    assert calls["n"] == 3
+    for a, b, c in zip(plain, first, second, strict=True):
+        assert torch.equal(a.encoder_latents, b.encoder_latents)
+        assert torch.equal(a.latents, b.latents) and torch.equal(a.latents, c.latents)
+        assert a.indices == c.indices and torch.equal(a.frames, c.frames)
+    assert torch.equal(
+        torch.cat([b.latents for b in regrouped]), torch.cat([b.latents for b in plain])
+    )
+    assert torch.equal(sub[0].latents[1], plain[0].latents[2])
+    # Another dataset object is never served from this cache.
+    list(Task.iter_embedded(bundle, synthetic_dataset(n_episodes=10, horizon=3), batch_size=4))
+    assert calls["n"] == 6 and len(bundle.encoder_cache) == 10
 
 
 def test_iter_embedded_refuses_a_thawed_encoder() -> None:

@@ -44,7 +44,9 @@ from torch.utils.data import DataLoader, Dataset, Subset, TensorDataset
 from hyperbolic_world_model.data import build_dataset
 from hyperbolic_world_model.data.synthetic import collate
 from hyperbolic_world_model.models.registry import ModelBundle, build_model
+from hyperbolic_world_model.paths import ckpt_root, device_override, drop_blank_env
 from hyperbolic_world_model.tasks import Task, build_task
+from hyperbolic_world_model.tasks.base import EncoderCache
 from hyperbolic_world_model.tasks.compositional_generalization import (
     normalise_holdout,
     split_dataset_by_combination,
@@ -216,12 +218,21 @@ def evaluate(
     device: str,
     tasks: list[Task] | None = None,
 ) -> list[Any]:
-    """Run every task listed in ``cfg.tasks`` (or the pre-built ``tasks``) and return the results."""
+    """Run every task listed in ``cfg.tasks`` (or the pre-built ``tasks``) and return the results.
+
+    With ``training.cache_latents`` (default true) the tasks share one :class:`EncoderCache`, so
+    the frozen encoder runs over the evaluation data once instead of once per task.
+    """
     out = []
-    for task in build_tasks(cfg) if tasks is None else tasks:
-        res = task.run(bundle, dataset, device=device)
-        log.info("task %s (%s, K=%s): %s", res.task, res.geometry, res.curvature, res.metrics)
-        out.append(res)
+    if bool(cfg.training.get("cache_latents", True)):
+        bundle.encoder_cache = EncoderCache(dataset)
+    try:
+        for task in build_tasks(cfg) if tasks is None else tasks:
+            res = task.run(bundle, dataset, device=device)
+            log.info("task %s (%s, K=%s): %s", res.task, res.geometry, res.curvature, res.metrics)
+            out.append(res)
+    finally:
+        bundle.encoder_cache = None  # the latents are only valid for this dataset and this call
     return out
 
 
@@ -306,12 +317,7 @@ def write_outputs(
         bundle.encoder.assert_frozen()
         # One file per run: the sweep's 90 runs share experiment_name, so the output_dir leaf
         # (geometry=...,K=...,dim=...,seed=...) keeps them from overwriting each other.
-        ckpt_dir = (
-            Path(os.environ.get("CKPT_ROOT") or "checkpoints")
-            / "predictors"
-            / cfg.experiment_name
-            / Path(cfg.output_dir).name
-        )
+        ckpt_dir = ckpt_root() / "predictors" / cfg.experiment_name / Path(cfg.output_dir).name
         ckpt_dir.mkdir(parents=True, exist_ok=True)
         ckpt_path = ckpt_dir / "head.pt"
         torch.save(bundle.predictor.state_dict(), ckpt_path)
@@ -322,7 +328,10 @@ def write_outputs(
 
 def run(cfg: DictConfig) -> dict[str, Any]:
     """Programmatic entry point (used by ``tests/test_smoke_experiment.py``)."""
-    device = os.environ.get("HWM_DEVICE", cfg.get("device", "cpu"))
+    # Before any config value is read: a blank DATA_ROOT (the .env template exported as is) must
+    # fall back to the ``oc.env`` default rather than resolve the data root to "/droid".
+    drop_blank_env()
+    device = device_override() or cfg.get("device", "cpu")
     set_seed(int(cfg.seed))
     tasks = build_tasks(cfg)
     train_ds = build_dataset(cfg.data, split="train")

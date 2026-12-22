@@ -13,7 +13,7 @@ bash scripts/run_smoke.sh
 # Full pipeline (GPU, requires weights and data)
 bash scripts/download_weights.sh          # V-JEPA 2, DINOv2, Cosmos 3 Nano (HF_TOKEN for Cosmos)
 bash scripts/generate_cosmos3_trajectories.sh
-bash scripts/run_baseline.sh
+bash scripts/run_baseline.sh               # Euclidean head over the sweep's dimensions and seeds
 bash scripts/run_curvature_sweep.sh both
 bash scripts/make_report.sh               # regenerates every table and figure from outputs/
 ```
@@ -79,10 +79,16 @@ the list of tables and figures).
 | Variable | Default | Effect |
 |---|---|---|
 | `HF_TOKEN` | unset | Authenticates Hugging Face downloads (needed for gated Cosmos 3) |
-| `WANDB_API_KEY` | unset | Enables Weights & Biases logging; JSON logs are always written |
 | `DATA_ROOT` | `data` | Root for datasets |
 | `CKPT_ROOT` | `checkpoints` | Root for encoder weights and trained heads |
 | `HWM_DEVICE` | config `device` (`cpu`) | Forces the device (CI sets `cpu`) |
 
-`training.cache_latents` (default `true`) encodes the dataset once with the frozen encoder and trains
-the head on cached latents; set it to `false` only when the latents do not fit in memory.
+A variable that is set but blank counts as unset. `.env.example` lists `DATA_ROOT=` and
+`CKPT_ROOT=` with no value and the run scripts export `.env` as it stands; `paths.py` reads every
+variable through one helper and the trainer drops blank ones before the config is resolved, so
+`${oc.env:DATA_ROOT,data}` gives `data/droid` rather than `/droid`.
+
+`training.cache_latents` (default `true`) encodes the training set once with the frozen encoder
+and trains the head on cached latents, and lets the tasks share one pass of the encoder over the
+evaluation set instead of one pass each; set it to `false` only when the latents do not fit in
+memory.
