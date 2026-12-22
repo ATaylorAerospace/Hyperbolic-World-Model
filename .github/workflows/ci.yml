@@ -13,7 +13,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Everything in CI runs on CPU. Torch is pulled from the CPU wheel index to keep the job small.
+  # Everything in CI runs on CPU. Torch is pulled from the CPU wheel index to keep the job small,
+  # at the version uv.lock pins.
   TORCH_INDEX_URL: https://download.pytorch.org/whl/cpu
   HWM_DEVICE: cpu
 
@@ -44,11 +45,16 @@ jobs:
           enable-cache: true
       - name: Set up Python
         run: uv python install 3.11
-      - name: Install (CPU torch)
+      # Every version comes from uv.lock, torch included (its CPU build). This step used to take
+      # the newest release of everything, and went red the day torch 2.16 removed
+      # torch.jit.script, which geoopt calls on import: no commit had changed.
+      - name: Install (CPU torch, every version from uv.lock)
         run: |
           uv venv --python 3.11
-          uv pip install torch --index-url "$TORCH_INDEX_URL"
-          uv pip install -e ".[dev]"
+          uv export --frozen --no-hashes --no-emit-project --no-annotate > "$RUNNER_TEMP/locked.txt"
+          uv pip install "$(grep -E '^torch==' "$RUNNER_TEMP/locked.txt")" --index-url "$TORCH_INDEX_URL"
+          grep -vE '^torch==' "$RUNNER_TEMP/locked.txt" > "$RUNNER_TEMP/constraints.txt"
+          uv pip install -e ".[dev]" -c "$RUNNER_TEMP/constraints.txt"
       - name: Unit tests (geometry, metrics, data, models, tasks, training and reporting)
         run: uv run --no-sync pytest tests/geometry tests/metrics tests/data tests/models tests/tasks tests/training tests/reporting -v
 
@@ -64,11 +70,16 @@ jobs:
           enable-cache: true
       - name: Set up Python
         run: uv python install 3.11
-      - name: Install (CPU torch)
+      # Every version comes from uv.lock, torch included (its CPU build). This step used to take
+      # the newest release of everything, and went red the day torch 2.16 removed
+      # torch.jit.script, which geoopt calls on import: no commit had changed.
+      - name: Install (CPU torch, every version from uv.lock)
         run: |
           uv venv --python 3.11
-          uv pip install torch --index-url "$TORCH_INDEX_URL"
-          uv pip install -e ".[dev]"
+          uv export --frozen --no-hashes --no-emit-project --no-annotate > "$RUNNER_TEMP/locked.txt"
+          uv pip install "$(grep -E '^torch==' "$RUNNER_TEMP/locked.txt")" --index-url "$TORCH_INDEX_URL"
+          grep -vE '^torch==' "$RUNNER_TEMP/locked.txt" > "$RUNNER_TEMP/constraints.txt"
+          uv pip install -e ".[dev]" -c "$RUNNER_TEMP/constraints.txt"
       - name: Run the smoke experiment end to end
         run: uv run --no-sync bash scripts/run_smoke.sh
       # The unit-test job runs the per-package suites only; the end-to-end tests (all three
