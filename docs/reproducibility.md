@@ -37,9 +37,16 @@ attention kernels, and seed-to-seed variance is reported anyway.
 ## Lockfile
 
 `uv.lock` pins every dependency (including transitive ones) and is committed. `uv sync` installs
-exactly those versions. CI installs CPU-only torch from the PyTorch wheel index for speed; the
-resolved versions of everything else match the lockfile. Do not edit `uv.lock` by hand; run
-`uv lock` after changing `pyproject.toml`.
+exactly those versions. CI installs the same versions: torch as the CPU build of the locked
+release, from the PyTorch wheel index for speed, and everything else constrained to the lockfile
+(`uv export` gives the versions). It used to take the newest release of each package, and went
+red with no commit changed on the day torch 2.16 removed `torch.jit.script`, which geoopt calls
+when it is imported. Do not edit `uv.lock` by hand; run `uv lock` after changing
+`pyproject.toml`.
+
+torch is bounded below 2.16 in `pyproject.toml` for that reason: geoopt 0.5.1 is its latest
+release and nothing in this package imports without it. Lift the bound when a geoopt release
+supports newer torch.
 
 ## Weights and data provenance
 
